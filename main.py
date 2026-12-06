@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
-from discord.ext import commands, tasks
+from discord.ext import commands
 
 # ===================== НАСТРОЙКИ =====================
 TOKEN = os.getenv("DISCORD_TOKEN")
@@ -21,10 +21,6 @@ MAX_PER_TYPE = 25               # максимум боссов в одной к
 REGISTRAR_ROLE = "Регистратор"  # кто может создавать сборы и менять список боссов
 PING_ROLE = "Состав"            # роль, которую бот пингует при сборе
 ANY = "any"                     # служебный ключ для слота «Любой»
-
-# За сколько минут до начала напоминать участникам (0 = в момент начала)
-REMINDER_OFFSETS = [15, 0]
-REMINDER_GRACE = 120            # секунд: если окно напоминания пропущено дольше, не отправляем
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
 DEFAULT_BOSSES = {
@@ -417,4 +413,304 @@ class RaidModal(discord.ui.Modal):
             label="Роли по пачкам (строка = пачка)",
             style=discord.TextStyle.paragraph,
             default=prefill.get("comp") or default_comp,
-            placeholder="Пачка 1: Клерик 1, Стрелок
+            placeholder="Пачка 1: Клерик 1, Стрелок 1, Любой 3\nПачка 2: Любой 5",
+            max_length=4000)
+        self.subs = discord.ui.TextInput(
+            label=f"Мест в замену (0–{MAX_SUBS})", default=prefill.get("subs") or "2", max_length=2)
+        self.comment = discord.ui.TextInput(
+            label="Комментарий (необязательно)", required=False,
+            default=prefill.get("comment") or None, max_length=200)
+        for item in (self.when, self.comp, self.subs, self.comment):
+            self.add_item(item)
+
+    async def fail(self, interaction: discord.Interaction, text: str):
+        prefill = {
+            "when": self.when.value,
+            "comp": self.comp.value,
+            "subs": self.subs.value,
+            "comment": self.comment.value,
+        }
+        await interaction.response.send_message(
+            text, view=RetryView(self.boss_name, self.boss, prefill), ephemeral=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        dt = parse_time(self.when.value)
+        if not dt:
+            return await self.fail(
+                interaction, "Не понял время. Примеры: `20:00`, `20 00`, `07.12 20:00`.")
+        try:
+            subs_cap = int(self.subs.value.strip() or 0)
+        except ValueError:
+            return await self.fail(interaction, "Замена должна быть числом.")
+        if not 0 <= subs_cap <= MAX_SUBS:
+            return await self.fail(interaction, f"Замена: от 0 до {MAX_SUBS}.")
+        party_slots, err = parse_all(self.comp.value, interaction.guild, self.n_parties)
+        if err:
+            return await self.fail(interaction, err)
+
+        raid = {
+            "boss": self.boss_name,
+            "size": self.boss["size"],
+            "author": interaction.user.id,
+            "ts": int(dt.timestamp()),
+            "comment": self.comment.value.strip(),
+            "closed": False,
+            "parties": [{"slots": s, "m": {k: [] for k in s}} for s in party_slots],
+            "subs": {"cap": subs_cap, "list": []},
+        }
+        roles = class_role_ids(interaction.user)
+        if roles:  # организатор сразу занимает своё место
+            try_join(raid, interaction.user.id, roles[0])
+
+        ping = discord.utils.get(interaction.guild.roles, name=PING_ROLE)
+        content = f"{ping.mention + ' ' if ping else ''}Собираем на **{self.boss_name}**!"
+        await interaction.response.send_message(
+            content=content, embed=build_embed(raid), view=RaidView(),
+            allowed_mentions=discord.AllowedMentions(roles=True))
+        msg = await interaction.original_response()
+        async with lock:
+            data["raids"][str(msg.id)] = raid
+            save()
+
+
+# ---------------- Панель выбора боссов ----------------
+class PanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        groups = {}
+        for name, b in data["bosses"].items():
+            groups.setdefault(b["type"], []).append(name)
+        for typ, names in list(groups.items())[:MAX_TYPES]:
+            select = discord.ui.Select(
+                placeholder=f"{typ}…",
+                custom_id=f"pick:{typ}"[:100],
+                options=[
+                    discord.SelectOption(
+                        label=n[:100], value=n,
+                        description=f"{data['bosses'][n]['size']} чел.")
+                    for n in names[:MAX_PER_TYPE]
+                ],
+            )
+            select.callback = self.on_pick
+            self.add_item(select)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        name = interaction.data["values"][0]
+        boss = data["bosses"].get(name)
+        if not boss:
+            return await interaction.response.send_message("Этого босса уже нет в списке.", ephemeral=True)
+        if not is_registrar(interaction.user):
+            return await interaction.response.send_message(
+                f"Создавать сборы может только роль «{REGISTRAR_ROLE}».", ephemeral=True)
+        await interaction.response.send_modal(RaidModal(name, boss))
+        try:  # сразу сбрасываем выбранный пункт, чтобы можно было выбрать тот же данж снова
+            await interaction.message.edit(view=PanelView())
+        except Exception:
+            pass
+
+
+async def refresh_panels():
+    view = PanelView()
+    if view.children:
+        bot.add_view(view)
+    for p in list(data["panels"]):
+        try:
+            channel = bot.get_channel(p["channel"]) or await bot.fetch_channel(p["channel"])
+            msg = await channel.fetch_message(p["message"])
+            await msg.edit(view=view if view.children else None)
+        except discord.NotFound:
+            data["panels"].remove(p)
+        except discord.HTTPException:
+            pass
+    save()
+
+
+# ---------------- Бот и команды ----------------
+class Bot(commands.Bot):
+    def __init__(self):
+        super().__init__(command_prefix="!", intents=discord.Intents.default())
+
+    async def setup_hook(self):
+        changed = load()
+        panel_view = PanelView()
+        if panel_view.children:
+            self.add_view(panel_view)
+        self.add_view(RaidView())
+        await self.tree.sync()
+        if changed:  # список боссов изменился: обновить панели в каналах
+            try:
+                await refresh_panels()
+            except Exception as e:
+                print("Не удалось обновить панель:", e)
+
+
+bot = Bot()
+
+
+def all_types():
+    return sorted({b["type"] for b in data["bosses"].values()})
+
+
+async def boss_autocomplete(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=n, value=n)
+            for n in data["bosses"] if current.lower() in n.lower()][:25]
+
+
+async def type_autocomplete(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=t, value=t)
+            for t in all_types() if current.lower() in t.lower()][:25]
+
+
+@bot.tree.command(name="panel", description="Отправить панель выбора боссов в этот канал")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def panel(interaction: discord.Interaction):
+    view = PanelView()
+    if not view.children:
+        return await interaction.response.send_message("Список боссов пуст. Добавь через /boss_add.", ephemeral=True)
+    embed = discord.Embed(
+        title="📋 Сбор на боссов и данжи",
+        description="Регистратор, выбери босса из списка, укажи время и состав.",
+        color=discord.Color.blurple())
+    msg = await interaction.channel.send(embed=embed, view=view)
+    data["panels"].append({"channel": msg.channel.id, "message": msg.id})
+    save()
+    await interaction.response.send_message("Панель отправлена ✅", ephemeral=True)
+
+
+@bot.tree.command(name="boss_add", description="Добавить босса / данж или изменить существующего")
+@app_commands.guild_only()
+@app_commands.rename(name="название", size="человек", typ="тип", comp="состав")
+@app_commands.describe(
+    name="Название босса или данжа (если такое уже есть, оно обновится)",
+    size="Сколько человек нужно (кратно 5, максимум 100)",
+    typ="Категория в списке: выбери существующую или напиши новую",
+    comp="Состав одной пачки по умолчанию, например: Целитель 1, Любой 4 (необязательно)")
+@app_commands.autocomplete(typ=type_autocomplete)
+async def boss_add(interaction: discord.Interaction, name: str, size: int, typ: str, comp: str = ""):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    if size <= 0 or size % PARTY_SIZE or size > 100:
+        return await interaction.response.send_message(
+            f"Число человек должно быть кратно {PARTY_SIZE}, не больше 100.", ephemeral=True)
+    if len(name) > 90 or len(typ) > 40:
+        return await interaction.response.send_message("Слишком длинное название или категория.", ephemeral=True)
+    types = all_types()
+    if typ not in types and len(types) >= MAX_TYPES:
+        return await interaction.response.send_message(
+            f"В панели может быть не больше {MAX_TYPES} категорий. Используй существующую: {', '.join(types)}.",
+            ephemeral=True)
+    in_type = [n for n, b in data["bosses"].items() if b["type"] == typ and n != name]
+    if len(in_type) >= MAX_PER_TYPE:
+        return await interaction.response.send_message(
+            f"В категории «{typ}» уже {MAX_PER_TYPE} боссов, это максимум для списка.", ephemeral=True)
+    async with lock:
+        data["bosses"][name] = {"size": size, "type": typ, "comp": comp}
+        save()
+    await refresh_panels()
+    await interaction.response.send_message(f"✅ «{name}» ({size} чел., {typ}) сохранён.", ephemeral=True)
+
+
+@bot.tree.command(name="boss_rename", description="Переименовать босса / данж")
+@app_commands.guild_only()
+@app_commands.rename(old="старое", new="новое")
+@app_commands.describe(old="Текущее название", new="Новое название")
+@app_commands.autocomplete(old=boss_autocomplete)
+async def boss_rename(interaction: discord.Interaction, old: str, new: str):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    new = new.strip()
+    if old not in data["bosses"]:
+        return await interaction.response.send_message("Такого нет в списке.", ephemeral=True)
+    if not new or len(new) > 90:
+        return await interaction.response.send_message("Название пустое или слишком длинное.", ephemeral=True)
+    if new in data["bosses"] and new != old:
+        return await interaction.response.send_message("Босс с таким названием уже есть.", ephemeral=True)
+    async with lock:
+        # порядок в списке сохраняется
+        data["bosses"] = {(new if n == old else n): b for n, b in data["bosses"].items()}
+        save()
+    await refresh_panels()
+    await interaction.response.send_message(f"✏️ «{old}» теперь «{new}».", ephemeral=True)
+
+
+@bot.tree.command(name="type_rename", description="Переименовать категорию в списке")
+@app_commands.guild_only()
+@app_commands.rename(old="старая", new="новая")
+@app_commands.describe(old="Текущая категория", new="Новое название категории")
+@app_commands.autocomplete(old=type_autocomplete)
+async def type_rename(interaction: discord.Interaction, old: str, new: str):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    new = new.strip()
+    if old not in all_types():
+        return await interaction.response.send_message("Такой категории нет.", ephemeral=True)
+    if not new or len(new) > 40:
+        return await interaction.response.send_message("Название пустое или слишком длинное.", ephemeral=True)
+    count = sum(1 for b in data["bosses"].values() if b["type"] in (old, new))
+    if new != old and count > MAX_PER_TYPE:
+        return await interaction.response.send_message(
+            f"После объединения в категории было бы больше {MAX_PER_TYPE} боссов.", ephemeral=True)
+    async with lock:
+        for b in data["bosses"].values():
+            if b["type"] == old:
+                b["type"] = new
+        save()
+    await refresh_panels()
+    await interaction.response.send_message(f"✏️ Категория «{old}» теперь «{new}».", ephemeral=True)
+
+
+@bot.tree.command(name="boss_remove", description="Удалить босса / данж из списка")
+@app_commands.guild_only()
+@app_commands.rename(name="название")
+@app_commands.autocomplete(name=boss_autocomplete)
+async def boss_remove(interaction: discord.Interaction, name: str):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        if name not in data["bosses"]:
+            return await interaction.response.send_message("Такого нет в списке.", ephemeral=True)
+        del data["bosses"][name]
+        save()
+    await refresh_panels()
+    await interaction.response.send_message(f"🗑 «{name}» удалён.", ephemeral=True)
+
+
+@bot.tree.command(name="boss_list", description="Показать список боссов и данжей")
+@app_commands.guild_only()
+async def boss_list(interaction: discord.Interaction):
+    groups = {}
+    for name, b in data["bosses"].items():
+        groups.setdefault(b["type"], []).append(f"• {name} — {b['size']} чел.")
+    text = "\n\n".join(f"**{t}**\n" + "\n".join(v) for t, v in groups.items()) or "Список пуст."
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+@bot.tree.command(name="role_add", description="Сделать Discord-роль боевой (классом / ролью в пачке)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def role_add(interaction: discord.Interaction, role: discord.Role):
+    async with lock:
+        if str(role.id) not in data["roles"]:
+            data["roles"].append(str(role.id))
+            save()
+    await interaction.response.send_message(f"✅ {role.name} теперь боевая роль.", ephemeral=True)
+
+
+@bot.tree.command(name="role_remove", description="Убрать роль из боевых")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def role_remove(interaction: discord.Interaction, role: discord.Role):
+    async with lock:
+        if str(role.id) in data["roles"]:
+            data["roles"].remove(str(role.id))
+            save()
+    await interaction.response.send_message(f"🗑 {role.name} убрана из боевых.", ephemeral=True)
+
+
+@bot.event
+async def on_ready():
+    print(f"Бот запущен как {bot.user}")
+
+
+bot.run(TOKEN)
