@@ -8,19 +8,26 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 # ===================== НАСТРОЙКИ =====================
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
+VERSION = 3                     # версия формата данных (для разовых обновлений)
 TZ = ZoneInfo("Europe/Moscow")  # в каком поясе регистратор вводит время
 PARTY_SIZE = 5
-MAX_SUBS = 10
+MAX_PARTIES = 20                # максимум пачек в одном сборе (20 пачек = 100 человек)
+DEFAULT_SUBS = 5                # мест в замене по умолчанию
+MAX_SUBS = 10                   # максимум мест в замене
 MAX_TYPES = 5                   # максимум категорий в панели (ограничение Discord)
 MAX_PER_TYPE = 25               # максимум боссов в одной категории (ограничение Discord)
 REGISTRAR_ROLE = "Регистратор"  # кто может создавать сборы и менять список боссов
 PING_ROLE = "Состав"            # роль, которую бот пингует при сборе
 ANY = "any"                     # служебный ключ для слота «Любой»
+
+# За сколько минут до начала напоминать участникам (0 = в момент начала)
+REMINDER_OFFSETS = [15, 0]
+REMINDER_GRACE = 120            # секунд: если окно напоминания пропущено дольше, не отправляем
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
 DEFAULT_BOSSES = {
@@ -36,7 +43,7 @@ DEFAULT_BOSSES = {
 
 lock = asyncio.Lock()
 data = {
-    "ver": 2,
+    "ver": VERSION,
     "bosses": copy.deepcopy(DEFAULT_BOSSES),
     "roles": [],    # id боевых Discord-ролей (классы / роли в пачке)
     "panels": [],   # где висят панели выбора боссов
@@ -54,10 +61,9 @@ def migrate_raids():
 
 
 def migrate_bosses(old_ver):
-    """Разовая чистка списка (срабатывает один раз при переходе на эту версию).
-    После первого запуска этот блок можно удалить."""
+    """Разовая чистка списка (срабатывает один раз при переходе на версию 2)."""
     if old_ver >= 2:
-        return False
+        return
     bosses = data["bosses"]
     for name in list(bosses):
         b = bosses[name]
@@ -67,23 +73,22 @@ def migrate_bosses(old_ver):
             b["type"] = "Священные земли"
     for name, b in DEFAULT_BOSSES.items():
         bosses.setdefault(name, copy.deepcopy(b))
-    data["ver"] = 2
-    return True
 
 
 def load():
-    """Возвращает True, если список боссов изменился и панели надо обновить."""
-    old_ver = 2
+    """Загружает данные и возвращает версию, с которой они были сохранены."""
+    old_ver = VERSION
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, encoding="utf-8") as f:
             loaded = json.load(f)
         old_ver = loaded.get("ver", 1)
         data.update(loaded)
     migrate_raids()
-    changed = migrate_bosses(old_ver)
-    if changed:
+    migrate_bosses(old_ver)
+    data["ver"] = VERSION
+    if old_ver < VERSION:
         save()
-    return changed
+    return old_ver
 
 
 def save():
@@ -189,12 +194,37 @@ def parse_all(text, guild, n_parties):
     return result, None
 
 
+def slots_to_text(slots, guild):
+    """Состав пачки в виде строки для окошка редактирования."""
+    parts = []
+    for key, cap in slots.items():
+        if key == ANY:
+            name = "Любой"
+        else:
+            role = guild.get_role(int(key))
+            name = role.name if role else "Любой"
+        parts.append(f"{name} {cap}")
+    return ", ".join(parts)
+
+
 # ---------------- Логика записи ----------------
 def remove_user(raid, uid):
     for party in raid["parties"]:
         for lst in party["m"].values():
             lst[:] = [e for e in lst if e["u"] != uid]
     raid["subs"]["list"] = [e for e in raid["subs"]["list"] if e["u"] != uid]
+
+
+def place_entry(parties, e):
+    """Ставит человека в первую подходящую пачку (сначала своя роль, потом «Любой»)."""
+    for key in (e["r"], ANY):
+        for p in parties:
+            cap = p["slots"].get(key, 0)
+            lst = p["m"].setdefault(key, [])
+            if len(lst) < cap:
+                lst.append(e)
+                return True
+    return False
 
 
 def try_join(raid, uid, role, target="auto"):
@@ -209,21 +239,50 @@ def try_join(raid, uid, role, target="auto"):
             return None
         err = "В замене нет свободных мест."
     else:
-        idxs = range(len(raid["parties"])) if target == "auto" else [int(target)]
-        for key in (role, ANY):  # сначала своё место, потом «Любой»
-            for i in idxs:
-                party = raid["parties"][i]
-                cap = party["slots"].get(key, 0)
-                lst = party["m"].setdefault(key, [])
-                if len(lst) < cap:
-                    lst.append(entry)
-                    return None
+        parties = raid["parties"] if target == "auto" else [raid["parties"][int(target)]]
+        if place_entry(parties, entry):
+            return None
         if target == "auto":
             err = "Для этой роли свободных мест нет."
         else:
             err = f"В пачке {int(target) + 1} для этой роли свободных мест нет."
     raid["parties"], raid["subs"] = backup
     return err
+
+
+def rebuild(raid, party_slots, subs_cap):
+    """Пересобирает пачки и замену под новое число мест, не теряя записавшихся.
+    Возвращает (parties, subs, ошибка)."""
+    parties = [{"slots": s, "m": {k: [] for k in s}} for s in party_slots]
+    subs = {"cap": subs_cap, "list": []}
+    overflow = []
+    # 1) все остаются на своих местах, если место ещё есть
+    for i, old in enumerate(raid["parties"]):
+        for key, lst in old["m"].items():
+            for e in lst:
+                if (i < len(parties)
+                        and len(parties[i]["m"].get(key, [])) < parties[i]["slots"].get(key, 0)):
+                    parties[i]["m"][key].append(e)
+                else:
+                    overflow.append(e)
+    for e in raid["subs"]["list"]:
+        if len(subs["list"]) < subs_cap:
+            subs["list"].append(e)
+        else:
+            overflow.append(e)
+    # 2) кому не хватило места: в другую пачку, затем в замену
+    lost = []
+    for e in overflow:
+        if place_entry(parties, e):
+            continue
+        if len(subs["list"]) < subs_cap:
+            subs["list"].append(e)
+        else:
+            lost.append(e)
+    if lost:
+        who = ", ".join(f"<@{e['u']}>" for e in lost)
+        return None, None, f"Не помещаются: {who}. Оставь больше мест или увеличь замену."
+    return parties, subs, None
 
 
 def slot_label(key):
@@ -332,6 +391,76 @@ class JoinView(discord.ui.View):
         await interaction.response.edit_message(content="Ты записан ✅", view=None)
 
 
+class RetryView(discord.ui.View):
+    """Кнопка «Исправить и повторить»: открывает окошко заново с уже введёнными значениями."""
+
+    def __init__(self, make_modal):
+        super().__init__(timeout=300)
+        self.make_modal = make_modal
+
+    @discord.ui.button(label="Исправить и повторить", style=discord.ButtonStyle.primary, emoji="✏️")
+    async def retry(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(self.make_modal())
+
+
+class EditModal(discord.ui.Modal):
+    """Изменение мест в уже созданном сборе."""
+
+    def __init__(self, message, raid, prefill=None):
+        super().__init__(title=f"Места: {raid['boss']}"[:45])
+        self.message = message
+        self.raid = raid
+        prefill = prefill or {}
+        default_comp = "\n".join(slots_to_text(p["slots"], message.guild) for p in raid["parties"])
+        self.comp = discord.ui.TextInput(
+            label="Роли по пачкам (строка = пачка)",
+            style=discord.TextStyle.paragraph,
+            default=prefill.get("comp") or default_comp,
+            placeholder="Добавь строку, чтобы добавить пачку; убери, чтобы убрать",
+            max_length=4000)
+        self.subs = discord.ui.TextInput(
+            label=f"Мест в замену (0–{MAX_SUBS})",
+            default=prefill.get("subs") or str(raid["subs"]["cap"]), max_length=2)
+        self.add_item(self.comp)
+        self.add_item(self.subs)
+
+    async def fail(self, interaction: discord.Interaction, text: str):
+        prefill = {"comp": self.comp.value, "subs": self.subs.value}
+        await interaction.response.send_message(
+            text, view=RetryView(lambda: EditModal(self.message, self.raid, prefill)), ephemeral=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            subs_cap = int(self.subs.value.strip() or 0)
+        except ValueError:
+            return await self.fail(interaction, "Замена должна быть числом.")
+        if not 0 <= subs_cap <= MAX_SUBS:
+            return await self.fail(interaction, f"Замена: от 0 до {MAX_SUBS}.")
+
+        lines = self.comp.value.splitlines()
+        while lines and not lines[-1].strip():
+            lines.pop()
+        n_parties = max(1, len(lines))
+        if n_parties > MAX_PARTIES:
+            return await self.fail(interaction, f"Пачек может быть не больше {MAX_PARTIES}.")
+        party_slots, err = parse_all("\n".join(lines), interaction.guild, n_parties)
+        if err:
+            return await self.fail(interaction, err)
+
+        async with lock:
+            raid = data["raids"].get(str(self.message.id))
+            if not raid or raid["closed"]:
+                return await interaction.response.send_message("Сбор закрыт.", ephemeral=True)
+            parties, subs, err = rebuild(raid, party_slots, subs_cap)
+            if err:
+                return await self.fail(interaction, err)
+            raid["parties"], raid["subs"] = parties, subs
+            raid["size"] = n_parties * PARTY_SIZE
+            save()
+            await self.message.edit(embed=build_embed(raid))
+        await interaction.response.send_message("Места обновлены ✅", ephemeral=True)
+
+
 class RaidView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -368,6 +497,16 @@ class RaidView(discord.ui.View):
             save()
             await interaction.response.edit_message(embed=build_embed(raid))
 
+    @discord.ui.button(label="Изменить места", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="raid:edit")
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        raid = data["raids"].get(str(interaction.message.id))
+        if not raid or raid["closed"]:
+            return await interaction.response.send_message("Сбор закрыт.", ephemeral=True)
+        if interaction.user.id != raid["author"] and not is_registrar(interaction.user):
+            return await interaction.response.send_message(
+                "Менять места может только организатор или регистратор.", ephemeral=True)
+        await interaction.response.send_modal(EditModal(interaction.message, raid))
+
     @discord.ui.button(label="Закрыть сбор", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="raid:close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with lock:
@@ -383,20 +522,6 @@ class RaidView(discord.ui.View):
 
 
 # ---------------- Создание сбора ----------------
-class RetryView(discord.ui.View):
-    """Кнопка «Исправить и повторить»: открывает окошко с уже введёнными значениями."""
-
-    def __init__(self, boss_name, boss, prefill):
-        super().__init__(timeout=300)
-        self.boss_name = boss_name
-        self.boss = boss
-        self.prefill = prefill
-
-    @discord.ui.button(label="Исправить и повторить", style=discord.ButtonStyle.primary, emoji="✏️")
-    async def retry(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(RaidModal(self.boss_name, self.boss, self.prefill))
-
-
 class RaidModal(discord.ui.Modal):
     def __init__(self, boss_name, boss, prefill=None):
         super().__init__(title=f"Сбор: {boss_name}"[:45])
@@ -416,7 +541,8 @@ class RaidModal(discord.ui.Modal):
             placeholder="Пачка 1: Клерик 1, Стрелок 1, Любой 3\nПачка 2: Любой 5",
             max_length=4000)
         self.subs = discord.ui.TextInput(
-            label=f"Мест в замену (0–{MAX_SUBS})", default=prefill.get("subs") or "2", max_length=2)
+            label=f"Мест в замену (0–{MAX_SUBS})",
+            default=prefill.get("subs") or str(DEFAULT_SUBS), max_length=2)
         self.comment = discord.ui.TextInput(
             label="Комментарий (необязательно)", required=False,
             default=prefill.get("comment") or None, max_length=200)
@@ -431,7 +557,7 @@ class RaidModal(discord.ui.Modal):
             "comment": self.comment.value,
         }
         await interaction.response.send_message(
-            text, view=RetryView(self.boss_name, self.boss, prefill), ephemeral=True)
+            text, view=RetryView(lambda: RaidModal(self.boss_name, self.boss, prefill)), ephemeral=True)
 
     async def on_submit(self, interaction: discord.Interaction):
         dt = parse_time(self.when.value)
@@ -452,9 +578,11 @@ class RaidModal(discord.ui.Modal):
             "boss": self.boss_name,
             "size": self.boss["size"],
             "author": interaction.user.id,
+            "channel": interaction.channel_id,  # нужен для напоминаний
             "ts": int(dt.timestamp()),
             "comment": self.comment.value.strip(),
             "closed": False,
+            "reminded": [],
             "parties": [{"slots": s, "m": {k: [] for k in s}} for s in party_slots],
             "subs": {"cap": subs_cap, "list": []},
         }
@@ -525,23 +653,139 @@ async def refresh_panels():
     save()
 
 
+async def refresh_raid_views():
+    """Один раз обновляет кнопки у открытых сборов (добавляет «Изменить места»)."""
+    await bot.wait_until_ready()
+    for raid_id, raid in list(data["raids"].items()):
+        if raid["closed"] or not raid.get("channel"):
+            continue
+        try:
+            channel = bot.get_channel(raid["channel"]) or await bot.fetch_channel(raid["channel"])
+            await channel.get_partial_message(int(raid_id)).edit(view=RaidView())
+        except discord.HTTPException:
+            pass
+        await asyncio.sleep(1)
+
+
+# ---------------- Напоминания ----------------
+def participants(raid):
+    """Возвращает (основной состав, замена): списки id без повторов."""
+    main, seen = [], set()
+    for party in raid["parties"]:
+        for lst in party["m"].values():
+            for e in lst:
+                if e["u"] not in seen:
+                    seen.add(e["u"])
+                    main.append(e["u"])
+    subs = []
+    for e in raid["subs"]["list"]:
+        if e["u"] not in seen:
+            seen.add(e["u"])
+            subs.append(e["u"])
+    return main, subs
+
+
+def chunk_mentions(ids, limit=1500):
+    """Режет список тегов на куски, чтобы влезть в лимит Discord на длину сообщения."""
+    chunks, cur = [], ""
+    for uid in ids:
+        mention = f"<@{uid}> "
+        if len(cur) + len(mention) > limit:
+            chunks.append(cur.strip())
+            cur = ""
+        cur += mention
+    if cur:
+        chunks.append(cur.strip())
+    return chunks
+
+
+async def send_reminder(raid_id, raid, offset):
+    main, subs = participants(raid)
+    if not main and not subs:
+        return
+    channel = bot.get_channel(raid["channel"]) or await bot.fetch_channel(raid["channel"])
+    if offset == 0:
+        head = f"🔔 Сбор на **{raid['boss']}** начинается сейчас!"
+    else:
+        head = (f"⏰ Через {offset} мин. сбор на **{raid['boss']}** "
+                f"(<t:{raid['ts']}:t>, <t:{raid['ts']}:R>)")
+    parts = []
+    main_chunks = chunk_mentions(main)
+    if main_chunks:
+        parts.append(f"{head}\nУчастники: {main_chunks[0]}")
+        parts.extend(main_chunks[1:])
+    else:
+        parts.append(head)
+    parts.extend(f"Замена: {c}" for c in chunk_mentions(subs))
+
+    allowed = discord.AllowedMentions(users=True, roles=False, everyone=False)
+    first = True
+    for text in parts:
+        if first:
+            first = False
+            try:  # первое сообщение отправляем ответом на сообщение сбора
+                await channel.get_partial_message(int(raid_id)).reply(
+                    text, allowed_mentions=allowed, mention_author=False)
+                continue
+            except discord.HTTPException:
+                pass
+        await channel.send(text, allowed_mentions=allowed)
+
+
+@tasks.loop(seconds=30)
+async def reminder_loop():
+    now = datetime.now(TZ).timestamp()
+    due = []
+    changed = False
+    async with lock:
+        for raid_id, raid in data["raids"].items():
+            if raid["closed"] or not raid.get("channel"):
+                continue
+            sent = raid.setdefault("reminded", [])
+            for offset in REMINDER_OFFSETS:
+                if offset in sent:
+                    continue
+                moment = raid["ts"] - offset * 60
+                if now < moment:
+                    continue
+                sent.append(offset)
+                changed = True
+                if now - moment <= REMINDER_GRACE:  # окно пропущено: не шлём запоздавшее
+                    due.append((raid_id, copy.deepcopy(raid), offset))
+        if changed:
+            save()
+    for raid_id, raid, offset in due:
+        try:
+            await send_reminder(raid_id, raid, offset)
+        except Exception as e:
+            print("Не удалось отправить напоминание:", e)
+
+
+@reminder_loop.before_loop
+async def before_reminder_loop():
+    await bot.wait_until_ready()
+
+
 # ---------------- Бот и команды ----------------
 class Bot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=discord.Intents.default())
 
     async def setup_hook(self):
-        changed = load()
+        old_ver = load()
         panel_view = PanelView()
         if panel_view.children:
             self.add_view(panel_view)
         self.add_view(RaidView())
         await self.tree.sync()
-        if changed:  # список боссов изменился: обновить панели в каналах
+        reminder_loop.start()
+        if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
                 await refresh_panels()
             except Exception as e:
                 print("Не удалось обновить панель:", e)
+        if old_ver < 3:  # добавить кнопку «Изменить места» в открытые сборы
+            asyncio.create_task(refresh_raid_views())
 
 
 bot = Bot()
@@ -590,9 +834,10 @@ async def panel(interaction: discord.Interaction):
 async def boss_add(interaction: discord.Interaction, name: str, size: int, typ: str, comp: str = ""):
     if not is_registrar(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
-    if size <= 0 or size % PARTY_SIZE or size > 100:
+    if size <= 0 or size % PARTY_SIZE or size > MAX_PARTIES * PARTY_SIZE:
         return await interaction.response.send_message(
-            f"Число человек должно быть кратно {PARTY_SIZE}, не больше 100.", ephemeral=True)
+            f"Число человек должно быть кратно {PARTY_SIZE}, не больше {MAX_PARTIES * PARTY_SIZE}.",
+            ephemeral=True)
     if len(name) > 90 or len(typ) > 40:
         return await interaction.response.send_message("Слишком длинное название или категория.", ephemeral=True)
     types = all_types()
