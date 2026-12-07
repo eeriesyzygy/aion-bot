@@ -1,8 +1,10 @@
 import asyncio
 import copy
+import io
 import json
 import os
 import re
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -11,25 +13,34 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 # ===================== НАСТРОЙКИ =====================
+# Многое из этого теперь меняется командой /settings, а здесь лежат значения по умолчанию.
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
-VERSION = 3                     # версия формата данных (для разовых обновлений)
-TZ = ZoneInfo("Europe/Moscow")  # в каком поясе регистратор вводит время
+VERSION = 4                     # версия формата данных (для разовых обновлений)
 PARTY_SIZE = 5
 MAX_PARTIES = 20                # максимум пачек в одном сборе (20 пачек = 100 человек)
-DEFAULT_SUBS = 5                # мест в замене по умолчанию
 MAX_SUBS = 10                   # максимум мест в замене
 MAX_TYPES = 5                   # максимум категорий в панели (ограничение Discord)
 MAX_PER_TYPE = 25               # максимум боссов в одной категории (ограничение Discord)
-REGISTRAR_ROLE = "Регистратор"  # кто может создавать сборы и менять список боссов
-PING_ROLE = "Состав"            # роль, которую бот пингует при сборе
+REGISTRAR_ROLE = "Регистратор"  # название роли регистратора по умолчанию
+PING_ROLE = "Состав"            # название роли для пинга по умолчанию
 ANY = "any"                     # служебный ключ для слота «Любой»
 LOW_ROLE_SHARE = 0.5            # роль считается «малочисленной», если людей меньше этой доли от среднего
 BALANCE_PAGE = 30               # сколько человек показывать на одной странице списка роли
-
-# За сколько минут до начала напоминать участникам (0 = в момент начала)
-REMINDER_OFFSETS = [15, 0]
 REMINDER_GRACE = 120            # секунд: если окно напоминания пропущено дольше, не отправляем
+AUTO_CLOSE_HOURS = 6            # через сколько часов после начала сбор закрывается сам
+ARCHIVE_KEEP_DAYS = 90          # сколько дней хранить краткую запись в архиве
+BACKUP_EVERY_DAYS = 7           # как часто присылать автокопию
+
+DEFAULT_SETTINGS = {
+    "registrar_role": None,     # id роли; None = искать по названию REGISTRAR_ROLE
+    "ping_role": None,          # id роли; None = по названию PING_ROLE; "off" = не пинговать
+    "tz": "Europe/Moscow",      # часовой пояс, в котором вводится время
+    "reminders": [15, 0],       # за сколько минут до начала напоминать (0 = в момент начала)
+    "default_subs": 5,          # мест в замене по умолчанию
+    "keep_days": 14,            # сколько дней хранить закрытые сборы до переноса в архив
+    "log_channel": None,        # id канала журнала действий
+}
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
 DEFAULT_BOSSES = {
@@ -44,16 +55,42 @@ DEFAULT_BOSSES = {
 # ======================================================
 
 lock = asyncio.Lock()
-data = {
-    "ver": VERSION,
-    "bosses": copy.deepcopy(DEFAULT_BOSSES),
-    "roles": [],    # id боевых Discord-ролей (классы / роли в пачке)
-    "panels": [],   # где висят панели выбора боссов
-    "raids": {},    # активные сборы (ключ: id сообщения)
-    "away": {},     # игроки в отпуске: id -> {"until": метка времени или None, "reason": текст}
-}
 
 
+def fresh_data():
+    return {
+        "ver": VERSION,
+        "bosses": copy.deepcopy(DEFAULT_BOSSES),
+        "roles": [],          # id боевых Discord-ролей (классы / роли в пачке)
+        "panels": [],         # где висят панели выбора боссов
+        "raids": {},          # активные сборы (ключ: id сообщения)
+        "away": {},           # игроки в отпуске: id -> {"until": метка времени или None, "reason": текст}
+        "archive": [],        # краткие записи о завершённых сборах
+        "settings": dict(DEFAULT_SETTINGS),
+        "backup_users": [],   # кому присылать еженедельную копию
+        "last_backup": 0,
+    }
+
+
+data = fresh_data()
+
+
+def cfg(key):
+    return data["settings"].get(key, DEFAULT_SETTINGS[key])
+
+
+def get_tz():
+    try:
+        return ZoneInfo(cfg("tz"))
+    except Exception:
+        return ZoneInfo("Europe/Moscow")
+
+
+def now_dt():
+    return datetime.now(get_tz())
+
+
+# ---------------- Данные: загрузка, сохранение, переходы между версиями ----------------
 def migrate_raids():
     """Приводит старые сборы к новому формату (состав у каждой пачки свой)."""
     for raid in data["raids"].values():
@@ -78,18 +115,28 @@ def migrate_bosses(old_ver):
         bosses.setdefault(name, copy.deepcopy(b))
 
 
+def apply_loaded(loaded):
+    """Заменяет текущие данные загруженными (из файла или копии). Возвращает старую версию."""
+    old_ver = loaded.get("ver", 1)
+    base = fresh_data()
+    settings = dict(DEFAULT_SETTINGS)
+    settings.update(loaded.get("settings") or {})
+    base.update(loaded)
+    base["settings"] = settings
+    data.clear()
+    data.update(base)
+    migrate_raids()
+    migrate_bosses(old_ver)
+    data["ver"] = VERSION
+    return old_ver
+
+
 def load():
     """Загружает данные и возвращает версию, с которой они были сохранены."""
     old_ver = VERSION
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, encoding="utf-8") as f:
-            loaded = json.load(f)
-        old_ver = loaded.get("ver", 1)
-        data.update(loaded)
-    data.setdefault("away", {})
-    migrate_raids()
-    migrate_bosses(old_ver)
-    data["ver"] = VERSION
+            old_ver = apply_loaded(json.load(f))
     if old_ver < VERSION:
         save()
     return old_ver
@@ -100,14 +147,55 @@ def save():
         json.dump(data, f, ensure_ascii=False)
 
 
+# ---------------- Права ----------------
+def is_admin(member):
+    return member.guild_permissions.administrator
+
+
 def is_registrar(member):
-    return member.guild_permissions.administrator or any(
-        r.name == REGISTRAR_ROLE for r in member.roles)
+    if is_admin(member):
+        return True
+    rid = cfg("registrar_role")
+    if rid:
+        return any(str(r.id) == rid for r in member.roles)
+    return any(r.name == REGISTRAR_ROLE for r in member.roles)
+
+
+def get_ping_role(guild):
+    rid = cfg("ping_role")
+    if rid == "off":
+        return None
+    if rid:
+        return guild.get_role(int(rid))
+    return discord.utils.get(guild.roles, name=PING_ROLE)
 
 
 def class_role_ids(member):
     ids = set(data["roles"])
     return [str(r.id) for r in member.roles if str(r.id) in ids]
+
+
+# ---------------- Журнал действий ----------------
+_bg_tasks = set()
+
+
+def log(text):
+    """Пишет строку в канал журнала (если он настроен). Не задерживает основное действие."""
+    if not cfg("log_channel"):
+        return
+    task = asyncio.create_task(_send_log(text))
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
+
+
+async def _send_log(text):
+    try:
+        cid = int(cfg("log_channel"))
+        channel = bot.get_channel(cid) or await bot.fetch_channel(cid)
+        await channel.send(f"<t:{int(time.time())}:T> {text}"[:1900],
+                           allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        print("Не удалось записать в журнал:", e)
 
 
 # ---------------- Отпуск ----------------
@@ -116,7 +204,7 @@ def away_info(uid):
     rec = data["away"].get(str(uid))
     if not rec:
         return None
-    if rec["until"] is not None and rec["until"] < datetime.now(TZ).timestamp():
+    if rec["until"] is not None and rec["until"] < time.time():
         del data["away"][str(uid)]
         save()
         return None
@@ -142,10 +230,10 @@ def parse_end_of_day(text):
     m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?", text.strip())
     if not m:
         return None
-    now = datetime.now(TZ)
+    now = now_dt()
     try:
         year = int(m[3]) if m[3] else now.year
-        dt = datetime(year, int(m[2]), int(m[1]), 23, 59, tzinfo=TZ)
+        dt = datetime(year, int(m[2]), int(m[1]), 23, 59, tzinfo=get_tz())
         if not m[3] and dt < now:
             dt = dt.replace(year=year + 1)
     except ValueError:
@@ -160,7 +248,7 @@ TIME_SEP = r"[:;.,\-：\s]"
 
 def parse_time(text):
     text = text.strip()
-    now = datetime.now(TZ)
+    now = now_dt()
     try:
         # дата + время: 07.12 20:00, 07.12.2026 20;00, 07.12 20 00
         m = re.fullmatch(
@@ -168,7 +256,7 @@ def parse_time(text):
             text)
         if m:
             year = int(m[3]) if m[3] else now.year
-            dt = datetime(year, int(m[2]), int(m[1]), int(m[4]), int(m[5]), tzinfo=TZ)
+            dt = datetime(year, int(m[2]), int(m[1]), int(m[4]), int(m[5]), tzinfo=get_tz())
             if not m[3] and dt < now:
                 dt = dt.replace(year=year + 1)
             return dt
@@ -297,6 +385,47 @@ def try_join(raid, uid, role, target="auto"):
     return err
 
 
+def locate(raid, uid):
+    """Где стоит игрок: ('p', номер пачки, ключ слота, индекс) или ('s', None, None, индекс)."""
+    for i, party in enumerate(raid["parties"]):
+        for key, lst in party["m"].items():
+            for j, e in enumerate(lst):
+                if e["u"] == uid:
+                    return ("p", i, key, j)
+    for j, e in enumerate(raid["subs"]["list"]):
+        if e["u"] == uid:
+            return ("s", None, None, j)
+    return None
+
+
+def loc_list(raid, loc):
+    if loc[0] == "p":
+        return raid["parties"][loc[1]]["m"][loc[2]]
+    return raid["subs"]["list"]
+
+
+def can_hold(loc, entry):
+    """Подходит ли человек на это место по роли (в замене подходит любой)."""
+    return loc[0] == "s" or loc[2] == ANY or loc[2] == entry["r"]
+
+
+def swap_users(raid, a, b):
+    """Меняет двух игроков местами. Возвращает None или текст ошибки."""
+    if a == b:
+        return "Выбери двух разных игроков."
+    la, lb = locate(raid, a), locate(raid, b)
+    if not la or not lb:
+        return "Оба игрока должны быть записаны в этот сбор."
+    list_a, list_b = loc_list(raid, la), loc_list(raid, lb)
+    ea, eb = list_a[la[3]], list_b[lb[3]]
+    if not can_hold(lb, ea):
+        return f"<@{a}> не подходит по роли на место <@{b}>."
+    if not can_hold(la, eb):
+        return f"<@{b}> не подходит по роли на место <@{a}>."
+    list_a[la[3]], list_b[lb[3]] = eb, ea
+    return None
+
+
 def rebuild(raid, party_slots, subs_cap):
     """Пересобирает пачки и замену под новое число мест, не теряя записавшихся.
     Возвращает (parties, subs, ошибка)."""
@@ -377,6 +506,22 @@ def build_embed(raid):
     return embed
 
 
+def target_options(raid):
+    """Пункты списка «куда поставить»: любая пачка, конкретная пачка или замена."""
+    options = [discord.SelectOption(label="Любая свободная пачка", value="auto", default=True)]
+    for i, party in enumerate(raid["parties"]):
+        total = sum(party["slots"].values())
+        used = sum(len(l) for l in party["m"].values())
+        options.append(discord.SelectOption(
+            label=f"Пачка {i + 1}", value=str(i), description=f"свободно мест: {total - used}"))
+    subs = raid["subs"]
+    if subs["cap"] > 0:
+        options.append(discord.SelectOption(
+            label="Замена", value="sub",
+            description=f"свободно мест: {subs['cap'] - len(subs['list'])}"))
+    return options[:25]
+
+
 # ---------------- Сообщение сбора ----------------
 class JoinView(discord.ui.View):
     """Личное окошко: выбор пачки (или замены) и, если нужно, роли."""
@@ -387,18 +532,7 @@ class JoinView(discord.ui.View):
         self.role = role_ids[0] if len(role_ids) == 1 else None
         self.target = "auto"
 
-        options = [discord.SelectOption(label="Любая свободная пачка", value="auto", default=True)]
-        for i, party in enumerate(raid["parties"]):
-            total = sum(party["slots"].values())
-            used = sum(len(l) for l in party["m"].values())
-            options.append(discord.SelectOption(
-                label=f"Пачка {i + 1}", value=str(i), description=f"свободно мест: {total - used}"))
-        subs = raid["subs"]
-        if subs["cap"] > 0:
-            options.append(discord.SelectOption(
-                label="Замена", value="sub",
-                description=f"свободно мест: {subs['cap'] - len(subs['list'])}"))
-        party_select = discord.ui.Select(placeholder="Пачка", options=options[:25])
+        party_select = discord.ui.Select(placeholder="Пачка", options=target_options(raid))
         party_select.callback = self.on_party
         self.add_item(party_select)
 
@@ -435,6 +569,8 @@ class JoinView(discord.ui.View):
                 return await interaction.response.send_message(err, ephemeral=True)
             save()
             await self.message.edit(embed=build_embed(raid))
+            boss = raid["boss"]
+        log(f"➕ {interaction.user.mention} записался(лась) на **{boss}**")
         await interaction.response.edit_message(content="Ты записан ✅", view=None)
 
 
@@ -505,7 +641,155 @@ class EditModal(discord.ui.Modal):
             raid["size"] = n_parties * PARTY_SIZE
             save()
             await self.message.edit(embed=build_embed(raid))
+            boss = raid["boss"]
+        log(f"✏️ {interaction.user.mention} изменил(а) места в сборе **{boss}** "
+            f"({n_parties} пач., замена {subs_cap})")
         await interaction.response.send_message("Места обновлены ✅", ephemeral=True)
+
+
+class ManageView(discord.ui.View):
+    """Ручное управление составом для организатора и регистратора."""
+
+    def __init__(self, message, raid, guild):
+        super().__init__(timeout=300)
+        self.message = message
+        self.user_id = None
+        self.target = "auto"
+        self.role = "auto"
+
+        user_select = discord.ui.UserSelect(placeholder="Игрок", row=0)
+        user_select.callback = self.on_user
+        self.add_item(user_select)
+
+        target_select = discord.ui.Select(placeholder="Куда поставить", options=target_options(raid), row=1)
+        target_select.callback = self.on_target
+        self.add_item(target_select)
+
+        role_options = [discord.SelectOption(label="Роль: по ролям игрока (авто)", value="auto", default=True)]
+        for rid in data["roles"][:24]:
+            role = guild.get_role(int(rid))
+            if role:
+                role_options.append(discord.SelectOption(label=role.name[:100], value=rid))
+        role_select = discord.ui.Select(placeholder="Роль игрока в сборе", options=role_options, row=2)
+        role_select.callback = self.on_role
+        self.add_item(role_select)
+
+        add_btn = discord.ui.Button(label="Добавить", style=discord.ButtonStyle.success, emoji="✅", row=3)
+        add_btn.callback = self.on_add
+        remove_btn = discord.ui.Button(label="Убрать", style=discord.ButtonStyle.danger, emoji="🚪", row=3)
+        remove_btn.callback = self.on_remove
+        swap_btn = discord.ui.Button(label="Поменять местами…", style=discord.ButtonStyle.primary, emoji="🔁", row=3)
+        swap_btn.callback = self.on_swap
+        for b in (add_btn, remove_btn, swap_btn):
+            self.add_item(b)
+
+    async def on_user(self, interaction: discord.Interaction):
+        self.user_id = int(interaction.data["values"][0])
+        await interaction.response.defer()
+
+    async def on_target(self, interaction: discord.Interaction):
+        self.target = interaction.data["values"][0]
+        await interaction.response.defer()
+
+    async def on_role(self, interaction: discord.Interaction):
+        self.role = interaction.data["values"][0]
+        await interaction.response.defer()
+
+    async def on_add(self, interaction: discord.Interaction):
+        if not self.user_id:
+            return await interaction.response.send_message("Сначала выбери игрока.", ephemeral=True)
+        uid = self.user_id
+        if self.role == "auto":
+            member = interaction.guild.get_member(uid)
+            candidates = class_role_ids(member) if member else []
+            if not candidates:
+                return await interaction.response.send_message(
+                    "У игрока нет боевой роли. Выбери роль вручную в списке «Роль игрока в сборе».",
+                    ephemeral=True)
+        else:
+            candidates = [self.role]
+        async with lock:
+            raid = data["raids"].get(str(self.message.id))
+            if not raid or raid["closed"]:
+                return await interaction.response.edit_message(content="Сбор закрыт.", view=None)
+            err = "Нет свободных мест."
+            for rid in candidates:  # у игрока несколько ролей: пробуем по очереди
+                err = try_join(raid, uid, rid, self.target)
+                if err is None:
+                    break
+            if err:
+                return await interaction.response.send_message(err, ephemeral=True)
+            save()
+            await self.message.edit(embed=build_embed(raid))
+            boss = raid["boss"]
+        log(f"👥 {interaction.user.mention} поставил(а) <@{uid}> в сбор **{boss}**")
+        await interaction.response.edit_message(content=f"✅ <@{uid}> добавлен(а) в состав.")
+
+    async def on_remove(self, interaction: discord.Interaction):
+        if not self.user_id:
+            return await interaction.response.send_message("Сначала выбери игрока.", ephemeral=True)
+        uid = self.user_id
+        async with lock:
+            raid = data["raids"].get(str(self.message.id))
+            if not raid or raid["closed"]:
+                return await interaction.response.edit_message(content="Сбор закрыт.", view=None)
+            if not is_in_raid(raid, uid):
+                return await interaction.response.send_message(
+                    "Этого игрока нет в составе.", ephemeral=True)
+            remove_user(raid, uid)
+            save()
+            await self.message.edit(embed=build_embed(raid))
+            boss = raid["boss"]
+        log(f"🚪 {interaction.user.mention} убрал(а) <@{uid}> из сбора **{boss}**")
+        await interaction.response.edit_message(content=f"✅ <@{uid}> убран(а) из состава.")
+
+    async def on_swap(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            "Выбери двух игроков, которых нужно поменять местами:",
+            view=SwapView(self.message), ephemeral=True)
+
+
+class SwapView(discord.ui.View):
+    """Обмен местами двух игроков одним действием."""
+
+    def __init__(self, message):
+        super().__init__(timeout=300)
+        self.message = message
+        self.a = None
+        self.b = None
+        sel_a = discord.ui.UserSelect(placeholder="Первый игрок", row=0)
+        sel_a.callback = self.on_a
+        sel_b = discord.ui.UserSelect(placeholder="Второй игрок", row=1)
+        sel_b.callback = self.on_b
+        btn = discord.ui.Button(label="Поменять местами", style=discord.ButtonStyle.primary, emoji="🔁", row=2)
+        btn.callback = self.on_swap
+        for item in (sel_a, sel_b, btn):
+            self.add_item(item)
+
+    async def on_a(self, interaction: discord.Interaction):
+        self.a = int(interaction.data["values"][0])
+        await interaction.response.defer()
+
+    async def on_b(self, interaction: discord.Interaction):
+        self.b = int(interaction.data["values"][0])
+        await interaction.response.defer()
+
+    async def on_swap(self, interaction: discord.Interaction):
+        if not self.a or not self.b:
+            return await interaction.response.send_message("Выбери обоих игроков.", ephemeral=True)
+        async with lock:
+            raid = data["raids"].get(str(self.message.id))
+            if not raid or raid["closed"]:
+                return await interaction.response.edit_message(content="Сбор закрыт.", view=None)
+            err = swap_users(raid, self.a, self.b)
+            if err:
+                return await interaction.response.send_message(err, ephemeral=True)
+            save()
+            await self.message.edit(embed=build_embed(raid))
+            boss = raid["boss"]
+        log(f"🔁 {interaction.user.mention} поменял(а) местами <@{self.a}> и <@{self.b}> в сборе **{boss}**")
+        await interaction.response.edit_message(
+            content=f"✅ <@{self.a}> и <@{self.b}> поменялись местами.", view=None)
 
 
 class RaidView(discord.ui.View):
@@ -533,6 +817,8 @@ class RaidView(discord.ui.View):
                 if err:
                     return await interaction.response.send_message(err, ephemeral=True)
                 save()
+                boss = raid["boss"]
+                log(f"➕ {interaction.user.mention} записался(лась) на **{boss}**")
                 return await interaction.response.edit_message(embed=build_embed(raid))
             await interaction.response.send_message(
                 "Выбери пачку" + (" и роль" if len(roles) > 1 else "") + ":",
@@ -545,9 +831,13 @@ class RaidView(discord.ui.View):
             raid = data["raids"].get(str(interaction.message.id))
             if not raid or raid["closed"]:
                 return await interaction.response.send_message("Сбор закрыт.", ephemeral=True)
+            was_in = is_in_raid(raid, interaction.user.id)
             remove_user(raid, interaction.user.id)
             save()
+            boss = raid["boss"]
             await interaction.response.edit_message(embed=build_embed(raid))
+        if was_in:
+            log(f"🚪 {interaction.user.mention} вышел(ла) из сбора **{boss}**")
 
     @discord.ui.button(label="Изменить места", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="raid:edit")
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -558,6 +848,18 @@ class RaidView(discord.ui.View):
             return await interaction.response.send_message(
                 "Менять места может только организатор или регистратор.", ephemeral=True)
         await interaction.response.send_modal(EditModal(interaction.message, raid))
+
+    @discord.ui.button(label="Состав", style=discord.ButtonStyle.secondary, emoji="👥", custom_id="raid:manage")
+    async def manage(self, interaction: discord.Interaction, button: discord.ui.Button):
+        raid = data["raids"].get(str(interaction.message.id))
+        if not raid or raid["closed"]:
+            return await interaction.response.send_message("Сбор закрыт.", ephemeral=True)
+        if interaction.user.id != raid["author"] and not is_registrar(interaction.user):
+            return await interaction.response.send_message(
+                "Управлять составом может только организатор или регистратор.", ephemeral=True)
+        await interaction.response.send_message(
+            "Выбери игрока, куда его поставить и какая у него роль, затем нажми кнопку:",
+            view=ManageView(interaction.message, raid, interaction.guild), ephemeral=True)
 
     @discord.ui.button(label="Закрыть сбор", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="raid:close")
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -570,7 +872,9 @@ class RaidView(discord.ui.View):
                     "Закрыть может только организатор.", ephemeral=True)
             raid["closed"] = True
             save()
+            boss = raid["boss"]
             await interaction.response.edit_message(embed=build_embed(raid), view=None)
+        log(f"🔒 {interaction.user.mention} закрыл(а) сбор **{boss}**")
 
 
 # ---------------- Создание сбора ----------------
@@ -594,7 +898,7 @@ class RaidModal(discord.ui.Modal):
             max_length=4000)
         self.subs = discord.ui.TextInput(
             label=f"Мест в замену (0–{MAX_SUBS})",
-            default=prefill.get("subs") or str(DEFAULT_SUBS), max_length=2)
+            default=prefill.get("subs") or str(cfg("default_subs")), max_length=2)
         self.comment = discord.ui.TextInput(
             label="Комментарий (необязательно)", required=False,
             default=prefill.get("comment") or None, max_length=200)
@@ -630,7 +934,7 @@ class RaidModal(discord.ui.Modal):
             "boss": self.boss_name,
             "size": self.boss["size"],
             "author": interaction.user.id,
-            "channel": interaction.channel_id,  # нужен для напоминаний
+            "channel": interaction.channel_id,  # нужен для напоминаний и автозакрытия
             "ts": int(dt.timestamp()),
             "comment": self.comment.value.strip(),
             "closed": False,
@@ -642,7 +946,7 @@ class RaidModal(discord.ui.Modal):
         if roles:  # организатор сразу занимает своё место
             try_join(raid, interaction.user.id, roles[0])
 
-        ping = discord.utils.get(interaction.guild.roles, name=PING_ROLE)
+        ping = get_ping_role(interaction.guild)
         content = f"{ping.mention + ' ' if ping else ''}Собираем на **{self.boss_name}**!"
         await interaction.response.send_message(
             content=content, embed=build_embed(raid), view=RaidView(),
@@ -651,6 +955,7 @@ class RaidModal(discord.ui.Modal):
         async with lock:
             data["raids"][str(msg.id)] = raid
             save()
+        log(f"📌 {interaction.user.mention} создал(а) сбор **{self.boss_name}** на <t:{raid['ts']}:f>")
 
 
 # ---------------- Панель выбора боссов ----------------
@@ -681,7 +986,7 @@ class PanelView(discord.ui.View):
             return await interaction.response.send_message("Этого босса уже нет в списке.", ephemeral=True)
         if not is_registrar(interaction.user):
             return await interaction.response.send_message(
-                f"Создавать сборы может только роль «{REGISTRAR_ROLE}».", ephemeral=True)
+                "Создавать сборы может только регистратор.", ephemeral=True)
         await interaction.response.send_modal(RaidModal(name, boss))
         try:  # сразу сбрасываем выбранный пункт, чтобы можно было выбрать тот же данж снова
             await interaction.message.edit(view=PanelView())
@@ -706,7 +1011,7 @@ async def refresh_panels():
 
 
 async def refresh_raid_views():
-    """Один раз обновляет кнопки у открытых сборов (добавляет «Изменить места»)."""
+    """Один раз обновляет кнопки у открытых сборов (добавляет «Состав»)."""
     await bot.wait_until_ready()
     for raid_id, raid in list(data["raids"].items()):
         if raid["closed"] or not raid.get("channel"):
@@ -786,15 +1091,16 @@ async def send_reminder(raid_id, raid, offset):
 
 @tasks.loop(seconds=30)
 async def reminder_loop():
-    now = datetime.now(TZ).timestamp()
+    now = time.time()
     due = []
     changed = False
+    offsets = cfg("reminders")
     async with lock:
         for raid_id, raid in data["raids"].items():
             if raid["closed"] or not raid.get("channel"):
                 continue
             sent = raid.setdefault("reminded", [])
-            for offset in REMINDER_OFFSETS:
+            for offset in offsets:
                 if offset in sent:
                     continue
                 moment = raid["ts"] - offset * 60
@@ -818,11 +1124,102 @@ async def before_reminder_loop():
     await bot.wait_until_ready()
 
 
-# ---------------- Бот и команды ----------------
+# ---------------- Автоуборка ----------------
+def archive_entry(raid):
+    return {
+        "boss": raid["boss"],
+        "ts": raid["ts"],
+        "author": raid["author"],
+        "size": raid["size"],
+        "players": [e["u"] for p in raid["parties"] for l in p["m"].values() for e in l],
+        "subs": [e["u"] for e in raid["subs"]["list"]],
+    }
+
+
+async def run_cleanup():
+    """Закрывает давно начавшиеся сборы и переносит старые закрытые в архив.
+    Возвращает (сколько закрыто, сколько архивировано)."""
+    now = time.time()
+    keep = cfg("keep_days") * 86400
+    to_edit = []
+    archived = 0
+    changed = False
+    async with lock:
+        for raid_id, raid in list(data["raids"].items()):
+            if not raid["closed"] and raid["ts"] + AUTO_CLOSE_HOURS * 3600 < now:
+                raid["closed"] = True
+                changed = True
+                to_edit.append((raid_id, raid.get("channel"), build_embed(raid), raid["boss"]))
+            if raid["closed"] and raid["ts"] + keep < now:
+                data["archive"].append(archive_entry(raid))
+                del data["raids"][raid_id]
+                archived += 1
+                changed = True
+        before = len(data["archive"])
+        data["archive"] = [a for a in data["archive"] if a["ts"] + ARCHIVE_KEEP_DAYS * 86400 > now]
+        if len(data["archive"]) != before:
+            changed = True
+        if changed:
+            save()
+    for raid_id, channel_id, embed, boss in to_edit:
+        if channel_id:
+            try:
+                channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+                await channel.get_partial_message(int(raid_id)).edit(embed=embed, view=None)
+            except discord.HTTPException:
+                pass
+        log(f"🔒 Сбор **{boss}** закрыт автоматически")
+    if archived:
+        log(f"🧹 В архив перенесено сборов: {archived}")
+    return len(to_edit), archived
+
+
+@tasks.loop(hours=1)
+async def cleanup_loop():
+    try:
+        await run_cleanup()
+    except Exception as e:
+        print("Ошибка автоуборки:", e)
+
+
+@cleanup_loop.before_loop
+async def before_cleanup_loop():
+    await bot.wait_until_ready()
+
+
+# ---------------- Резервные копии ----------------
+def backup_file():
+    raw = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    name = f"bot_data_{now_dt().strftime('%Y-%m-%d_%H-%M')}.json"
+    return discord.File(io.BytesIO(raw), filename=name)
+
+
+@tasks.loop(hours=6)
+async def backup_loop():
+    if not data["backup_users"]:
+        return
+    if time.time() - data.get("last_backup", 0) < BACKUP_EVERY_DAYS * 86400:
+        return
+    data["last_backup"] = time.time()
+    save()
+    for uid in list(data["backup_users"]):
+        try:
+            user = bot.get_user(uid) or await bot.fetch_user(uid)
+            await user.send("💾 Еженедельная копия данных бота:", file=backup_file())
+        except Exception as e:
+            print("Не удалось отправить автокопию:", e)
+
+
+@backup_loop.before_loop
+async def before_backup_loop():
+    await bot.wait_until_ready()
+
+
+# ---------------- Бот ----------------
 class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
-        intents.members = True  # нужен для /balance (список участников по ролям)
+        intents.members = True  # нужен для /balance и ручного управления составом
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
@@ -837,12 +1234,14 @@ class Bot(commands.Bot):
         except Exception as e:
             print("ОШИБКА синхронизации команд:", e)
         reminder_loop.start()
+        cleanup_loop.start()
+        backup_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
                 await refresh_panels()
             except Exception as e:
                 print("Не удалось обновить панель:", e)
-        if old_ver < 3:  # добавить кнопку «Изменить места» в открытые сборы
+        if old_ver < 4:  # добавить кнопку «Состав» в открытые сборы
             asyncio.create_task(refresh_raid_views())
 
 
@@ -863,6 +1262,7 @@ async def type_autocomplete(interaction: discord.Interaction, current: str):
             for t in all_types() if current.lower() in t.lower()][:25]
 
 
+# ---------------- Команды: панель и список боссов ----------------
 @bot.tree.command(name="panel", description="Отправить панель выбора боссов в этот канал")
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
@@ -911,6 +1311,7 @@ async def boss_add(interaction: discord.Interaction, name: str, size: int, typ: 
         data["bosses"][name] = {"size": size, "type": typ, "comp": comp}
         save()
     await refresh_panels()
+    log(f"📋 {interaction.user.mention} добавил(а) или обновил(а) **{name}** ({size} чел., {typ})")
     await interaction.response.send_message(f"✅ «{name}» ({size} чел., {typ}) сохранён.", ephemeral=True)
 
 
@@ -934,6 +1335,7 @@ async def boss_rename(interaction: discord.Interaction, old: str, new: str):
         data["bosses"] = {(new if n == old else n): b for n, b in data["bosses"].items()}
         save()
     await refresh_panels()
+    log(f"✏️ {interaction.user.mention} переименовал(а) «{old}» в «{new}»")
     await interaction.response.send_message(f"✏️ «{old}» теперь «{new}».", ephemeral=True)
 
 
@@ -960,6 +1362,7 @@ async def type_rename(interaction: discord.Interaction, old: str, new: str):
                 b["type"] = new
         save()
     await refresh_panels()
+    log(f"✏️ {interaction.user.mention} переименовал(а) категорию «{old}» в «{new}»")
     await interaction.response.send_message(f"✏️ Категория «{old}» теперь «{new}».", ephemeral=True)
 
 
@@ -976,6 +1379,7 @@ async def boss_remove(interaction: discord.Interaction, name: str):
         del data["bosses"][name]
         save()
     await refresh_panels()
+    log(f"🗑 {interaction.user.mention} удалил(а) «{name}» из списка")
     await interaction.response.send_message(f"🗑 «{name}» удалён.", ephemeral=True)
 
 
@@ -997,6 +1401,7 @@ async def role_add(interaction: discord.Interaction, role: discord.Role):
         if str(role.id) not in data["roles"]:
             data["roles"].append(str(role.id))
             save()
+    log(f"⚔️ {interaction.user.mention} сделал(а) {role.mention} боевой ролью")
     await interaction.response.send_message(f"✅ {role.name} теперь боевая роль.", ephemeral=True)
 
 
@@ -1008,10 +1413,11 @@ async def role_remove(interaction: discord.Interaction, role: discord.Role):
         if str(role.id) in data["roles"]:
             data["roles"].remove(str(role.id))
             save()
+    log(f"⚔️ {interaction.user.mention} убрал(а) {role.mention} из боевых ролей")
     await interaction.response.send_message(f"🗑 {role.name} убрана из боевых.", ephemeral=True)
 
 
-# ---------------- Отпуск ----------------
+# ---------------- Команды: отпуск ----------------
 @bot.tree.command(name="away", description="Уйти в отпуск: бот уберёт тебя из будущих сборов")
 @app_commands.guild_only()
 @app_commands.rename(until="до", reason="причина")
@@ -1025,13 +1431,13 @@ async def away(interaction: discord.Interaction, until: str = "", reason: str = 
         if not dt:
             return await interaction.response.send_message(
                 "Не понял дату. Примеры: `15.12` или `15.12.2026`.", ephemeral=True)
-        if dt < datetime.now(TZ):
+        if dt < now_dt():
             return await interaction.response.send_message("Эта дата уже прошла.", ephemeral=True)
         until_ts = int(dt.timestamp())
 
     await interaction.response.defer(ephemeral=True)
     uid = interaction.user.id
-    now = datetime.now(TZ).timestamp()
+    now = time.time()
     changed = []
     async with lock:
         data["away"][str(uid)] = {"until": until_ts, "reason": reason.strip()[:100]}
@@ -1053,6 +1459,7 @@ async def away(interaction: discord.Interaction, until: str = "", reason: str = 
             pass
 
     rec = data["away"][str(uid)]
+    log(f"🏖 {interaction.user.mention} ушёл(ла) в отпуск {away_text(rec)}")
     text = f"🏖 Ты в отпуске {away_text(rec)}."
     if changed:
         text += f" Убрал тебя из сборов: {len(changed)}."
@@ -1067,6 +1474,7 @@ async def back(interaction: discord.Interaction):
         had = data["away"].pop(str(interaction.user.id), None)
         save()
     if had:
+        log(f"🏖 {interaction.user.mention} вернулся(лась) из отпуска")
         await interaction.response.send_message("С возвращением! Можно записываться на сборы.", ephemeral=True)
     else:
         await interaction.response.send_message("Ты и так не в отпуске.", ephemeral=True)
@@ -1220,6 +1628,282 @@ async def balance(interaction: discord.Interaction):
     await interaction.response.send_message(
         embed=view.embed, view=view, ephemeral=True,
         allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------------- Настройки ----------------
+def settings_embed(guild):
+    s = data["settings"]
+    if s["registrar_role"]:
+        role = guild.get_role(int(s["registrar_role"]))
+        registrar = role.mention if role else "роль удалена, выбери заново"
+    else:
+        registrar = f"по названию «{REGISTRAR_ROLE}»"
+    if s["ping_role"] == "off":
+        ping = "не пинговать"
+    elif s["ping_role"]:
+        role = guild.get_role(int(s["ping_role"]))
+        ping = role.mention if role else "роль удалена, выбери заново"
+    else:
+        ping = f"по названию «{PING_ROLE}»"
+    channel = f"<#{s['log_channel']}>" if s["log_channel"] else "выключен"
+    reminders = ", ".join(
+        "в момент начала" if m == 0 else f"за {m} мин" for m in sorted(s["reminders"], reverse=True)
+    ) or "выключены"
+
+    embed = discord.Embed(title="⚙️ Настройки бота", color=discord.Color.blurple())
+    embed.add_field(name="Роль регистратора", value=registrar, inline=True)
+    embed.add_field(name="Роль для пинга сборов", value=ping, inline=True)
+    embed.add_field(name="Канал журнала", value=channel, inline=True)
+    embed.add_field(name="Часовой пояс", value=f"{s['tz']} (сейчас {now_dt().strftime('%H:%M')})", inline=True)
+    embed.add_field(name="Напоминания", value=reminders, inline=True)
+    embed.add_field(name="Мест в замене по умолчанию", value=str(s["default_subs"]), inline=True)
+    embed.add_field(name="Хранить закрытые сборы", value=f"{s['keep_days']} дн. (потом в архив)", inline=True)
+    embed.add_field(name="Автокопии", value=f"получателей: {len(data['backup_users'])}", inline=True)
+    return embed
+
+
+class SettingsModal(discord.ui.Modal):
+    def __init__(self, guild, orig, prefill=None):
+        super().__init__(title="Время и лимиты")
+        self.guild = guild
+        self.orig = orig
+        prefill = prefill or {}
+        s = data["settings"]
+        self.tz = discord.ui.TextInput(
+            label="Часовой пояс (например Europe/Riga)",
+            default=prefill.get("tz") or s["tz"], max_length=50)
+        self.reminders = discord.ui.TextInput(
+            label="Напоминания, минуты до начала (15, 0)",
+            default=prefill.get("reminders") if "reminders" in prefill else ", ".join(map(str, s["reminders"])),
+            required=False, max_length=50)
+        self.subs = discord.ui.TextInput(
+            label=f"Мест в замену по умолчанию (0–{MAX_SUBS})",
+            default=prefill.get("subs") or str(s["default_subs"]), max_length=2)
+        self.keep = discord.ui.TextInput(
+            label="Хранить закрытые сборы, дней (1–365)",
+            default=prefill.get("keep") or str(s["keep_days"]), max_length=3)
+        for item in (self.tz, self.reminders, self.subs, self.keep):
+            self.add_item(item)
+
+    async def fail(self, interaction: discord.Interaction, text: str):
+        prefill = {"tz": self.tz.value, "reminders": self.reminders.value,
+                   "subs": self.subs.value, "keep": self.keep.value}
+        await interaction.response.send_message(
+            text, view=RetryView(lambda: SettingsModal(self.guild, self.orig, prefill)), ephemeral=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        tz_name = self.tz.value.strip()
+        try:
+            ZoneInfo(tz_name)
+        except Exception:
+            return await self.fail(
+                interaction, "Не знаю такой часовой пояс. Примеры: `Europe/Moscow`, `Europe/Riga`, `Asia/Almaty`.")
+        try:
+            offsets = sorted(
+                {int(x) for x in re.split(r"[,;\s]+", self.reminders.value.strip()) if x}, reverse=True)
+        except ValueError:
+            return await self.fail(interaction, "Напоминания: числа через запятую, например `15, 0`.")
+        if len(offsets) > 5 or any(o < 0 or o > 1440 for o in offsets):
+            return await self.fail(interaction, "Напоминаний не больше 5, каждое от 0 до 1440 минут.")
+        try:
+            subs = int(self.subs.value.strip())
+            keep = int(self.keep.value.strip())
+        except ValueError:
+            return await self.fail(interaction, "Замена и срок хранения должны быть числами.")
+        if not 0 <= subs <= MAX_SUBS:
+            return await self.fail(interaction, f"Замена: от 0 до {MAX_SUBS}.")
+        if not 1 <= keep <= 365:
+            return await self.fail(interaction, "Срок хранения: от 1 до 365 дней.")
+
+        async with lock:
+            data["settings"].update(tz=tz_name, reminders=offsets, default_subs=subs, keep_days=keep)
+            save()
+        log(f"⚙️ {interaction.user.mention} изменил(а) настройки времени и лимитов")
+        try:  # обновляем сообщение с настройками
+            await self.orig.edit_original_response(
+                embed=settings_embed(self.guild), view=SettingsView(self.guild, self.orig))
+        except Exception:
+            pass
+        await interaction.response.send_message("✅ Сохранено.", ephemeral=True)
+
+
+class SettingsView(discord.ui.View):
+    def __init__(self, guild, orig):
+        super().__init__(timeout=600)
+        self.guild = guild
+        self.orig = orig
+
+        reg = discord.ui.RoleSelect(placeholder="Роль регистратора", row=0)
+        reg.callback = self.on_registrar
+        ping = discord.ui.RoleSelect(placeholder="Роль, которую бот пингует при сборе", row=1)
+        ping.callback = self.on_ping
+        chan = discord.ui.ChannelSelect(
+            placeholder="Канал для журнала действий", channel_types=[discord.ChannelType.text], row=2)
+        chan.callback = self.on_channel
+        for item in (reg, ping, chan):
+            self.add_item(item)
+
+        buttons = (
+            ("Время и лимиты", "⚙️", self.on_limits),
+            ("Не пинговать", "🔕", self.on_no_ping),
+            ("Выключить журнал", "📴", self.on_log_off),
+            ("Сбросить роли", "↩️", self.on_reset_roles),
+        )
+        for label, emoji, callback in buttons:
+            btn = discord.ui.Button(label=label, emoji=emoji, row=3)
+            btn.callback = callback
+            self.add_item(btn)
+
+    async def refresh(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(
+            embed=settings_embed(self.guild), view=SettingsView(self.guild, self.orig))
+
+    async def on_registrar(self, interaction: discord.Interaction):
+        rid = interaction.data["values"][0]
+        async with lock:
+            data["settings"]["registrar_role"] = rid
+            save()
+        log(f"⚙️ {interaction.user.mention} назначил(а) регистратором <@&{rid}>")
+        await self.refresh(interaction)
+
+    async def on_ping(self, interaction: discord.Interaction):
+        rid = interaction.data["values"][0]
+        async with lock:
+            data["settings"]["ping_role"] = rid
+            save()
+        log(f"⚙️ {interaction.user.mention} назначил(а) роль для пинга <@&{rid}>")
+        await self.refresh(interaction)
+
+    async def on_channel(self, interaction: discord.Interaction):
+        cid = interaction.data["values"][0]
+        async with lock:
+            data["settings"]["log_channel"] = cid
+            save()
+        log(f"⚙️ {interaction.user.mention} включил(а) журнал в этом канале")
+        await self.refresh(interaction)
+
+    async def on_limits(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(SettingsModal(self.guild, self.orig))
+
+    async def on_no_ping(self, interaction: discord.Interaction):
+        async with lock:
+            data["settings"]["ping_role"] = "off"
+            save()
+        log(f"⚙️ {interaction.user.mention} выключил(а) пинг роли при сборе")
+        await self.refresh(interaction)
+
+    async def on_log_off(self, interaction: discord.Interaction):
+        log(f"⚙️ {interaction.user.mention} выключил(а) журнал")
+        async with lock:
+            data["settings"]["log_channel"] = None
+            save()
+        await self.refresh(interaction)
+
+    async def on_reset_roles(self, interaction: discord.Interaction):
+        async with lock:
+            data["settings"]["registrar_role"] = None
+            data["settings"]["ping_role"] = None
+            save()
+        log(f"⚙️ {interaction.user.mention} сбросил(а) роли регистратора и пинга на названия по умолчанию")
+        await self.refresh(interaction)
+
+
+@bot.tree.command(name="settings", description="Настройки бота: роли, журнал, время, напоминания")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def settings_cmd(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=settings_embed(interaction.guild),
+        view=SettingsView(interaction.guild, interaction), ephemeral=True)
+
+
+# ---------------- Копии и уборка ----------------
+@bot.tree.command(name="backup", description="Прислать файл с резервной копией данных бота")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def backup(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await interaction.user.send("💾 Резервная копия данных бота:", file=backup_file())
+        await interaction.followup.send("Отправил копию тебе в личные сообщения 💾", ephemeral=True)
+    except discord.HTTPException:
+        await interaction.followup.send(
+            "Личные сообщения закрыты, вот файл здесь:", file=backup_file(), ephemeral=True)
+    log(f"💾 {interaction.user.mention} скачал(а) резервную копию")
+
+
+@bot.tree.command(name="backup_auto", description="Включить или выключить автокопию раз в неделю в личные сообщения")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def backup_auto(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    uid = interaction.user.id
+    if uid in data["backup_users"]:
+        async with lock:
+            data["backup_users"].remove(uid)
+            save()
+        return await interaction.response.send_message("Автокопии выключены.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await interaction.user.send("💾 Автокопии включены, первая копия:", file=backup_file())
+    except discord.HTTPException:
+        return await interaction.followup.send(
+            "Не могу написать тебе в личные сообщения. Разреши их от участников сервера и повтори.",
+            ephemeral=True)
+    async with lock:
+        data["backup_users"].append(uid)
+        data["last_backup"] = time.time()
+        save()
+    log(f"💾 {interaction.user.mention} включил(а) автокопии")
+    await interaction.followup.send(
+        f"Готово. Копии будут приходить в личные сообщения раз в {BACKUP_EVERY_DAYS} дн.", ephemeral=True)
+
+
+@bot.tree.command(name="restore", description="Восстановить данные бота из файла резервной копии")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.rename(file="файл")
+@app_commands.describe(file="Файл bot_data_….json, который прислала команда /backup")
+async def restore(interaction: discord.Interaction, file: discord.Attachment):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    if file.size > 5 * 1024 * 1024:
+        return await interaction.response.send_message("Файл слишком большой.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        loaded = json.loads((await file.read()).decode("utf-8"))
+    except Exception:
+        return await interaction.followup.send("Не получилось прочитать файл. Нужен .json из /backup.", ephemeral=True)
+    if (not isinstance(loaded, dict) or not isinstance(loaded.get("bosses"), dict)
+            or not isinstance(loaded.get("raids"), dict) or not isinstance(loaded.get("roles"), list)):
+        return await interaction.followup.send("Это не похоже на файл копии бота.", ephemeral=True)
+    async with lock:
+        with open("bot_data.before_restore.json", "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)  # страховка: текущее состояние перед заменой
+        apply_loaded(loaded)
+        save()
+    await refresh_panels()
+    log(f"♻️ {interaction.user.mention} восстановил(а) данные из копии")
+    await interaction.followup.send(
+        "✅ Данные восстановлены. Прежнее состояние сохранено в bot_data.before_restore.json на хостинге.",
+        ephemeral=True)
+
+
+@bot.tree.command(name="cleanup", description="Запустить автоуборку старых сборов прямо сейчас")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def cleanup(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    closed, archived = await run_cleanup()
+    await interaction.followup.send(
+        f"🧹 Закрыто сборов: {closed}. Перенесено в архив: {archived}.", ephemeral=True)
 
 
 @bot.event
