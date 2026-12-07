@@ -24,6 +24,7 @@ MAX_PER_TYPE = 25               # максимум боссов в одной к
 REGISTRAR_ROLE = "Регистратор"  # кто может создавать сборы и менять список боссов
 PING_ROLE = "Состав"            # роль, которую бот пингует при сборе
 ANY = "any"                     # служебный ключ для слота «Любой»
+LOW_ROLE_SHARE = 0.5            # роль считается «малочисленной», если людей меньше этой доли от среднего
 
 # За сколько минут до начала напоминать участникам (0 = в момент начала)
 REMINDER_OFFSETS = [15, 0]
@@ -48,6 +49,7 @@ data = {
     "roles": [],    # id боевых Discord-ролей (классы / роли в пачке)
     "panels": [],   # где висят панели выбора боссов
     "raids": {},    # активные сборы (ключ: id сообщения)
+    "away": {},     # игроки в отпуске: id -> {"until": метка времени или None, "reason": текст}
 }
 
 
@@ -83,6 +85,7 @@ def load():
             loaded = json.load(f)
         old_ver = loaded.get("ver", 1)
         data.update(loaded)
+    data.setdefault("away", {})
     migrate_raids()
     migrate_bosses(old_ver)
     data["ver"] = VERSION
@@ -104,6 +107,49 @@ def is_registrar(member):
 def class_role_ids(member):
     ids = set(data["roles"])
     return [str(r.id) for r in member.roles if str(r.id) in ids]
+
+
+# ---------------- Отпуск ----------------
+def away_info(uid):
+    """Возвращает запись об отпуске или None. Закончившийся отпуск удаляется."""
+    rec = data["away"].get(str(uid))
+    if not rec:
+        return None
+    if rec["until"] is not None and rec["until"] < datetime.now(TZ).timestamp():
+        del data["away"][str(uid)]
+        save()
+        return None
+    return rec
+
+
+def away_text(rec):
+    if rec["until"] is None:
+        return "пока не вернётся"
+    return f"до <t:{int(rec['until'])}:D>"
+
+
+def is_in_raid(raid, uid):
+    for party in raid["parties"]:
+        for lst in party["m"].values():
+            if any(e["u"] == uid for e in lst):
+                return True
+    return any(e["u"] == uid for e in raid["subs"]["list"])
+
+
+def parse_end_of_day(text):
+    """«15.12» или «15.12.2026» -> конец этого дня (23:59). Возвращает datetime или None."""
+    m = re.fullmatch(r"(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?", text.strip())
+    if not m:
+        return None
+    now = datetime.now(TZ)
+    try:
+        year = int(m[3]) if m[3] else now.year
+        dt = datetime(year, int(m[2]), int(m[1]), 23, 59, tzinfo=TZ)
+        if not m[3] and dt < now:
+            dt = dt.replace(year=year + 1)
+    except ValueError:
+        return None
+    return dt
 
 
 # ---------------- Разбор ввода регистратора ----------------
@@ -471,6 +517,11 @@ class RaidView(discord.ui.View):
             raid = data["raids"].get(str(interaction.message.id))
             if not raid or raid["closed"]:
                 return await interaction.response.send_message("Сбор закрыт.", ephemeral=True)
+            rec = away_info(interaction.user.id)
+            if rec and (rec["until"] is None or raid["ts"] <= rec["until"]):
+                return await interaction.response.send_message(
+                    f"Ты в отпуске ({away_text(rec)}). Чтобы вернуться раньше, напиши /back.",
+                    ephemeral=True)
             roles = class_role_ids(interaction.user)
             if not roles:
                 return await interaction.response.send_message(
@@ -769,7 +820,9 @@ async def before_reminder_loop():
 # ---------------- Бот и команды ----------------
 class Bot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!", intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.members = True  # нужен для /balance (список участников по ролям)
+        super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
         old_ver = load()
@@ -953,9 +1006,140 @@ async def role_remove(interaction: discord.Interaction, role: discord.Role):
     await interaction.response.send_message(f"🗑 {role.name} убрана из боевых.", ephemeral=True)
 
 
+# ---------------- Отпуск ----------------
+@bot.tree.command(name="away", description="Уйти в отпуск: бот уберёт тебя из будущих сборов")
+@app_commands.guild_only()
+@app_commands.rename(until="до", reason="причина")
+@app_commands.describe(
+    until="До какой даты, например 15.12 или 15.12.2026 (пусто = пока сам не вернёшься)",
+    reason="Причина (необязательно)")
+async def away(interaction: discord.Interaction, until: str = "", reason: str = ""):
+    until_ts = None
+    if until.strip():
+        dt = parse_end_of_day(until)
+        if not dt:
+            return await interaction.response.send_message(
+                "Не понял дату. Примеры: `15.12` или `15.12.2026`.", ephemeral=True)
+        if dt < datetime.now(TZ):
+            return await interaction.response.send_message("Эта дата уже прошла.", ephemeral=True)
+        until_ts = int(dt.timestamp())
+
+    await interaction.response.defer(ephemeral=True)
+    uid = interaction.user.id
+    now = datetime.now(TZ).timestamp()
+    changed = []
+    async with lock:
+        data["away"][str(uid)] = {"until": until_ts, "reason": reason.strip()[:100]}
+        for raid_id, raid in data["raids"].items():
+            if raid["closed"] or not raid.get("channel") or raid["ts"] < now:
+                continue
+            if until_ts is not None and raid["ts"] > until_ts:
+                continue
+            if is_in_raid(raid, uid):
+                remove_user(raid, uid)
+                changed.append((raid_id, raid["channel"], build_embed(raid)))
+        save()
+
+    for raid_id, channel_id, embed in changed:  # обновляем сообщения сборов
+        try:
+            channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+            await channel.get_partial_message(int(raid_id)).edit(embed=embed)
+        except discord.HTTPException:
+            pass
+
+    rec = data["away"][str(uid)]
+    text = f"🏖 Ты в отпуске {away_text(rec)}."
+    if changed:
+        text += f" Убрал тебя из сборов: {len(changed)}."
+    text += " Чтобы вернуться раньше, напиши /back."
+    await interaction.followup.send(text, ephemeral=True)
+
+
+@bot.tree.command(name="back", description="Вернуться из отпуска")
+@app_commands.guild_only()
+async def back(interaction: discord.Interaction):
+    async with lock:
+        had = data["away"].pop(str(interaction.user.id), None)
+        save()
+    if had:
+        await interaction.response.send_message("С возвращением! Можно записываться на сборы.", ephemeral=True)
+    else:
+        await interaction.response.send_message("Ты и так не в отпуске.", ephemeral=True)
+
+
+@bot.tree.command(name="away_list", description="Кто сейчас в отпуске")
+@app_commands.guild_only()
+async def away_list(interaction: discord.Interaction):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    lines = []
+    for uid in list(data["away"]):
+        rec = away_info(int(uid))
+        if not rec:
+            continue
+        line = f"• <@{uid}> — {away_text(rec)}"
+        if rec.get("reason"):
+            line += f" ({rec['reason']})"
+        lines.append(line)
+    text = "🏖 **В отпуске:**\n" + "\n".join(lines) if lines else "Сейчас никто не в отпуске."
+    await interaction.response.send_message(
+        text[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------------- Баланс ролей ----------------
+@bot.tree.command(name="balance", description="Сколько человек в каждой боевой роли")
+@app_commands.guild_only()
+async def balance(interaction: discord.Interaction):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    guild = interaction.guild
+    rows = []
+    with_role = set()
+    away_total = 0
+    for rid in data["roles"]:
+        role = guild.get_role(int(rid))
+        if not role:
+            continue
+        members = [m for m in role.members if not m.bot]
+        away_n = sum(1 for m in members if away_info(m.id))
+        away_total += away_n
+        with_role.update(m.id for m in members)
+        rows.append((role, len(members), away_n))
+    if not rows:
+        return await interaction.response.send_message(
+            "Боевые роли не заданы. Добавь их командой /role_add.", ephemeral=True)
+
+    rows.sort(key=lambda r: r[1], reverse=True)
+    top = max(r[1] for r in rows) or 1
+    avg = sum(r[1] for r in rows) / len(rows)
+    lines = []
+    for role, n, away_n in rows:
+        bar = "█" * round(10 * n / top) + "░" * (10 - round(10 * n / top))
+        line = f"{role.mention} {bar} **{n}**"
+        if away_n:
+            line += f" (в отпуске: {away_n})"
+        if n < avg * LOW_ROLE_SHARE:
+            line += " ⚠️ мало"
+        lines.append(line)
+
+    no_role = sum(1 for m in guild.members if not m.bot and m.id not in with_role)
+    embed = discord.Embed(
+        title="⚖️ Баланс ролей",
+        description="\n".join(lines),
+        color=discord.Color.blurple())
+    embed.set_footer(text=(f"С боевой ролью: {len(with_role)} • В отпуске: {away_total} "
+                           f"• Без боевой роли: {no_role}"))
+    await interaction.response.send_message(
+        embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_ready():
     print(f"Бот запущен как {bot.user}")
 
 
-bot.run(TOKEN)
+try:
+    bot.run(TOKEN)
+except discord.PrivilegedIntentsRequired:
+    print("ОШИБКА: включи Server Members Intent: Discord Developer Portal -> твоё приложение -> "
+          "Bot -> Privileged Gateway Intents -> Server Members Intent, затем сохрани и перезапусти бота.")
