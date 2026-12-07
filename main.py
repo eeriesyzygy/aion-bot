@@ -25,6 +25,7 @@ REGISTRAR_ROLE = "Регистратор"  # кто может создават�
 PING_ROLE = "Состав"            # роль, которую бот пингует при сборе
 ANY = "any"                     # служебный ключ для слота «Любой»
 LOW_ROLE_SHARE = 0.5            # роль считается «малочисленной», если людей меньше этой доли от среднего
+BALANCE_PAGE = 30               # сколько человек показывать на одной странице списка роли
 
 # За сколько минут до начала напоминать участникам (0 = в момент начала)
 REMINDER_OFFSETS = [15, 0]
@@ -830,7 +831,11 @@ class Bot(commands.Bot):
         if panel_view.children:
             self.add_view(panel_view)
         self.add_view(RaidView())
-        await self.tree.sync()
+        try:
+            synced = await self.tree.sync()
+            print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
+        except Exception as e:
+            print("ОШИБКА синхронизации команд:", e)
         reminder_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
@@ -1087,50 +1092,134 @@ async def away_list(interaction: discord.Interaction):
 
 
 # ---------------- Баланс ролей ----------------
-@bot.tree.command(name="balance", description="Сколько человек в каждой боевой роли")
+def role_rows(guild):
+    """Боевые роли с их участниками, от самой многочисленной к самой малой."""
+    rows = []
+    for rid in data["roles"]:
+        role = guild.get_role(int(rid))
+        if role:
+            rows.append((role, [m for m in role.members if not m.bot]))
+    rows.sort(key=lambda r: len(r[1]), reverse=True)
+    return rows[:25]  # у Discord не больше 25 пунктов в списке и 25 блоков в карточке
+
+
+def balance_overview(guild, rows):
+    all_ids, away_ids = set(), set()
+    for _, members in rows:
+        for m in members:
+            all_ids.add(m.id)
+            if away_info(m.id):
+                away_ids.add(m.id)
+    total = len(all_ids)
+    no_role = sum(1 for m in guild.members if not m.bot and m.id not in all_ids)
+    top = max(len(m) for _, m in rows) or 1
+    avg = sum(len(m) for _, m in rows) / len(rows)
+
+    embed = discord.Embed(
+        title="⚖️ Баланс ролей",
+        description=(f"👥 Игроков с боевой ролью: **{total}**\n"
+                     f"🏖 В отпуске: **{len(away_ids)}**\n"
+                     f"❔ Без боевой роли: **{no_role}**"),
+        color=discord.Color.blurple())
+    for role, members in rows:
+        n = len(members)
+        filled = round(10 * n / top)
+        bar = "▰" * filled + "▱" * (10 - filled)
+        pct = round(100 * n / total) if total else 0
+        away_n = sum(1 for m in members if m.id in away_ids)
+        value = f"`{bar}`\n**{n}** чел. · {pct}%"
+        if away_n:
+            value += f"\n🏖 в отпуске: {away_n}"
+        if n < avg * LOW_ROLE_SHARE:
+            value += "\n⚠️ мало"
+        embed.add_field(name=role.name, value=value, inline=True)
+    embed.set_footer(text="Игрок с несколькими ролями считается в каждой • "
+                          "Выбери роль ниже, чтобы увидеть список")
+    return embed
+
+
+def balance_detail(role, members, page):
+    away_ids = {m.id for m in members if away_info(m.id)}
+    members = sorted(members, key=lambda m: (m.id in away_ids, m.display_name.lower()))
+    pages = max(1, (len(members) + BALANCE_PAGE - 1) // BALANCE_PAGE)
+    page = min(max(page, 0), pages - 1)
+    chunk = members[page * BALANCE_PAGE:(page + 1) * BALANCE_PAGE]
+    lines = [f"`{page * BALANCE_PAGE + i + 1:>2}.` {m.mention}" + (" 🏖" if m.id in away_ids else "")
+             for i, m in enumerate(chunk)]
+    desc = f"👥 **{len(members)}** участников"
+    if away_ids:
+        desc += f" · 🏖 в отпуске: **{len(away_ids)}**"
+    desc += "\n\n" + ("\n".join(lines) or "Пока никого.")
+    embed = discord.Embed(
+        title=f"👥 {role.name}", description=desc,
+        color=role.color if role.color.value else discord.Color.blurple())
+    embed.set_footer(text=f"Страница {page + 1}/{pages}")
+    return embed, page, pages
+
+
+class BalanceView(discord.ui.View):
+    """Сводка по ролям и список участников выбранной роли."""
+
+    def __init__(self, guild, selected=None, page=0):
+        super().__init__(timeout=300)
+        self.guild = guild
+        self.selected = selected
+        rows = role_rows(guild)
+        chosen = next(((r, m) for r, m in rows if str(r.id) == selected), None)
+
+        options = [
+            discord.SelectOption(
+                label=role.name[:100], value=str(role.id), description=f"{len(members)} чел.",
+                default=(str(role.id) == selected))
+            for role, members in rows
+        ]
+        select = discord.ui.Select(placeholder="Выбери роль, чтобы увидеть список", options=options)
+        select.callback = self.on_select
+        self.add_item(select)
+
+        if chosen:
+            self.embed, self.page, pages = balance_detail(chosen[0], chosen[1], page)
+            prev_btn = discord.ui.Button(label="◀", disabled=self.page == 0)
+            next_btn = discord.ui.Button(label="▶", disabled=self.page >= pages - 1)
+            summary_btn = discord.ui.Button(label="📊 Сводка", style=discord.ButtonStyle.primary)
+            prev_btn.callback = self.on_prev
+            next_btn.callback = self.on_next
+            summary_btn.callback = self.on_summary
+            for b in (prev_btn, next_btn, summary_btn):
+                self.add_item(b)
+        else:
+            self.selected = None
+            self.page = 0
+            self.embed = balance_overview(guild, rows)
+
+    async def show(self, interaction: discord.Interaction, view):
+        await interaction.response.edit_message(embed=view.embed, view=view)
+
+    async def on_select(self, interaction: discord.Interaction):
+        await self.show(interaction, BalanceView(self.guild, interaction.data["values"][0], 0))
+
+    async def on_prev(self, interaction: discord.Interaction):
+        await self.show(interaction, BalanceView(self.guild, self.selected, self.page - 1))
+
+    async def on_next(self, interaction: discord.Interaction):
+        await self.show(interaction, BalanceView(self.guild, self.selected, self.page + 1))
+
+    async def on_summary(self, interaction: discord.Interaction):
+        await self.show(interaction, BalanceView(self.guild))
+
+
+@bot.tree.command(name="balance", description="Сколько человек в каждой боевой роли и кто в них")
 @app_commands.guild_only()
 async def balance(interaction: discord.Interaction):
     if not is_registrar(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
-    guild = interaction.guild
-    rows = []
-    with_role = set()
-    away_total = 0
-    for rid in data["roles"]:
-        role = guild.get_role(int(rid))
-        if not role:
-            continue
-        members = [m for m in role.members if not m.bot]
-        away_n = sum(1 for m in members if away_info(m.id))
-        away_total += away_n
-        with_role.update(m.id for m in members)
-        rows.append((role, len(members), away_n))
-    if not rows:
+    if not role_rows(interaction.guild):
         return await interaction.response.send_message(
             "Боевые роли не заданы. Добавь их командой /role_add.", ephemeral=True)
-
-    rows.sort(key=lambda r: r[1], reverse=True)
-    top = max(r[1] for r in rows) or 1
-    avg = sum(r[1] for r in rows) / len(rows)
-    lines = []
-    for role, n, away_n in rows:
-        bar = "█" * round(10 * n / top) + "░" * (10 - round(10 * n / top))
-        line = f"{role.mention} {bar} **{n}**"
-        if away_n:
-            line += f" (в отпуске: {away_n})"
-        if n < avg * LOW_ROLE_SHARE:
-            line += " ⚠️ мало"
-        lines.append(line)
-
-    no_role = sum(1 for m in guild.members if not m.bot and m.id not in with_role)
-    embed = discord.Embed(
-        title="⚖️ Баланс ролей",
-        description="\n".join(lines),
-        color=discord.Color.blurple())
-    embed.set_footer(text=(f"С боевой ролью: {len(with_role)} • В отпуске: {away_total} "
-                           f"• Без боевой роли: {no_role}"))
+    view = BalanceView(interaction.guild)
     await interaction.response.send_message(
-        embed=embed, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        embed=view.embed, view=view, ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.event
