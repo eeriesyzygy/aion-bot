@@ -2934,7 +2934,7 @@ def protected_ids():
 
 
 def can_clear(member, channel):
-    return is_admin(member) or channel.permissions_for(member).manage_messages
+    return is_admin(member) or member.id == member.guild.owner_id
 
 
 class ClearConfirmView(discord.ui.View):
@@ -2976,7 +2976,7 @@ class ClearConfirmView(discord.ui.View):
 
 
 @bot.tree.command(name="clear", description="Удалить последние сообщения в этом канале")
-@app_commands.default_permissions(manage_messages=True)
+@app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 @app_commands.rename(count="сколько", user="от_кого", bots_only="только_боты")
 @app_commands.describe(count=f"Сколько последних сообщений проверить (до {CLEAR_MAX})",
