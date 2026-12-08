@@ -1254,6 +1254,7 @@ class Bot(commands.Bot):
         cleanup_loop.start()
         backup_loop.start()
         struct_loop.start()
+        autoclean_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
                 await refresh_panels()
@@ -2918,6 +2919,207 @@ async def raid_end(interaction: discord.Interaction):
 
 
 bot.tree.add_command(raid)
+
+
+# ---------------- Очистка сообщений ----------------
+CLEAR_MAX = 500          # максимум сообщений за одну команду /clear
+AUTOCLEAN_BATCH = 500    # максимум удалений в одном канале за один проход автоочистки
+
+
+def protected_ids():
+    """Сообщения, которые нельзя удалять: активные сборы и панели выбора боссов."""
+    ids = {int(k) for k in data["raids"]}
+    ids |= {int(p["message"]) for p in data["panels"]}
+    return ids
+
+
+def can_clear(member, channel):
+    return is_admin(member) or channel.permissions_for(member).manage_messages
+
+
+class ClearConfirmView(discord.ui.View):
+    def __init__(self, channel, count, user, bots_only):
+        super().__init__(timeout=120)
+        self.channel, self.count, self.user, self.bots_only = channel, count, user, bots_only
+
+    @discord.ui.button(label="Удалить", style=discord.ButtonStyle.danger, emoji="🧹")
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="⏳ Удаляю…", embed=None, view=None)
+        keep = protected_ids()
+
+        def check(m):
+            if m.pinned or m.id in keep:
+                return False
+            if self.user and m.author.id != self.user.id:
+                return False
+            if self.bots_only and not m.author.bot:
+                return False
+            return True
+
+        try:
+            deleted = await self.channel.purge(limit=self.count, check=check, bulk=True,
+                                               reason=f"Очистка: {interaction.user}")
+            text = f"✅ Удалено сообщений: {len(deleted)}."
+        except discord.Forbidden:
+            text = "⚠️ У бота нет прав. Нужны «Управлять сообщениями» и «Читать историю сообщений» в этом канале."
+        except discord.HTTPException as e:
+            text = f"⚠️ Ошибка Discord: {e.status}"
+        try:
+            await interaction.edit_original_response(content=text)
+        except discord.HTTPException:
+            pass
+        log(f"🧹 {interaction.user.mention} очистил(а) {self.channel.mention}: {text}")
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", embed=None, view=None)
+
+
+@bot.tree.command(name="clear", description="Удалить последние сообщения в этом канале")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.guild_only()
+@app_commands.rename(count="сколько", user="от_кого", bots_only="только_боты")
+@app_commands.describe(count=f"Сколько последних сообщений проверить (до {CLEAR_MAX})",
+                       user="Удалять только сообщения этого участника",
+                       bots_only="Удалять только сообщения ботов")
+async def clear_cmd(interaction: discord.Interaction,
+                    count: app_commands.Range[int, 1, CLEAR_MAX],
+                    user: discord.Member = None, bots_only: bool = False):
+    channel = interaction.channel
+    if not can_clear(interaction.user, channel):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    me = channel.permissions_for(interaction.guild.me)
+    if not (me.manage_messages and me.read_message_history):
+        return await interaction.response.send_message(
+            "⚠️ Боту нужны права «Управлять сообщениями» и «Читать историю сообщений» в этом канале.",
+            ephemeral=True)
+    what = f"последние **{count}** сообщений"
+    if user:
+        what += f" от {user.mention}"
+    if bots_only:
+        what += " (только от ботов)"
+    await interaction.response.send_message(
+        f"Удалить {what} в {channel.mention}?\nЗакреплённые сообщения, активные сборы и панели "
+        f"бот не тронет. Сообщения старше 14 дней удаляются медленно, по одному.",
+        view=ClearConfirmView(channel, count, user, bots_only), ephemeral=True)
+
+
+async def autoclean_channel(channel, hours, keep_bot):
+    keep = protected_ids()
+    cutoff = discord.utils.utcnow() - timedelta(hours=hours)
+
+    def check(m):
+        if m.pinned or m.id in keep:
+            return False
+        if keep_bot and m.author.bot:
+            return False
+        return True
+
+    deleted = await channel.purge(limit=AUTOCLEAN_BATCH, before=cutoff, check=check, bulk=True,
+                                  reason="Автоочистка (бот)")
+    return len(deleted)
+
+
+async def run_autoclean():
+    """Возвращает (удалено, ошибки)."""
+    total, errors = 0, []
+    for cid, rule in list(data.get("autoclean", {}).items()):
+        channel = bot.get_channel(int(cid))
+        if channel is None:
+            continue
+        try:
+            total += await autoclean_channel(channel, rule["hours"], rule.get("keep_bot", False))
+        except discord.Forbidden:
+            errors.append(f"<#{cid}>: нет прав")
+        except discord.HTTPException as e:
+            errors.append(f"<#{cid}>: ошибка {e.status}")
+    return total, errors
+
+
+@tasks.loop(minutes=10)
+async def autoclean_loop():
+    try:
+        total, errors = await run_autoclean()
+        if total:
+            log(f"🧹 Автоочистка: удалено сообщений {total}")
+        if errors:
+            print("Автоочистка:", "; ".join(errors))
+    except Exception as e:
+        print("Ошибка автоочистки:", e)
+
+
+@autoclean_loop.before_loop
+async def before_autoclean_loop():
+    await bot.wait_until_ready()
+
+
+autoclean = app_commands.Group(
+    name="autoclean", description="Автоматическая очистка старых сообщений в каналах",
+    guild_only=True, default_permissions=discord.Permissions(administrator=True))
+
+
+@autoclean.command(name="add", description="Включить автоочистку для канала")
+@app_commands.rename(channel="канал", hours="часов", keep_bot="не_трогать_ботов")
+@app_commands.describe(channel="Канал", hours="Удалять сообщения старше стольки часов (1-720)",
+                       keep_bot="Не удалять сообщения ботов")
+async def ac_add(interaction: discord.Interaction, channel: discord.TextChannel,
+                 hours: app_commands.Range[int, 1, 720] = 24, keep_bot: bool = False):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    me = channel.permissions_for(interaction.guild.me)
+    warn = ""
+    if not (me.view_channel and me.manage_messages and me.read_message_history):
+        warn = "\n⚠️ У бота в этом канале нет прав «Управлять сообщениями» и «Читать историю сообщений»."
+    async with lock:
+        data.setdefault("autoclean", {})[str(channel.id)] = {"hours": hours, "keep_bot": keep_bot}
+        save()
+    log(f"🧹 {interaction.user.mention} включил(а) автоочистку {channel.mention}: старше {hours} ч")
+    await interaction.response.send_message(
+        f"✅ {channel.mention}: удаляю сообщения старше **{hours} ч** "
+        f"({'сообщения ботов не трогаю' if keep_bot else 'включая сообщения ботов'}). "
+        f"Закреплённые, активные сборы и панели остаются.{warn}", ephemeral=True)
+
+
+@autoclean.command(name="remove", description="Выключить автоочистку канала")
+@app_commands.rename(channel="канал")
+async def ac_remove(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        removed = data.setdefault("autoclean", {}).pop(str(channel.id), None)
+        save()
+    if removed:
+        log(f"🧹 {interaction.user.mention} выключил(а) автоочистку {channel.mention}")
+    await interaction.response.send_message(
+        "Автоочистка выключена." if removed else "Для этого канала автоочистка не была включена.",
+        ephemeral=True)
+
+
+@autoclean.command(name="list", description="Каналы с автоочисткой")
+async def ac_list(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    rules = data.get("autoclean", {})
+    lines = [f"<#{cid}> — старше {r['hours']} ч" + (", боты не трогаются" if r.get("keep_bot") else "")
+             for cid, r in rules.items()]
+    await interaction.response.send_message(
+        "🧹 **Автоочистка:**\n" + ("\n".join(lines) if lines else "не настроена. Добавь канал через /autoclean add."),
+        ephemeral=True)
+
+
+@autoclean.command(name="run", description="Запустить автоочистку прямо сейчас")
+async def ac_run(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    total, errors = await run_autoclean()
+    text = f"🧹 Удалено сообщений: {total}."
+    if errors:
+        text += "\n⚠️ " + "; ".join(errors)
+    await interaction.followup.send(text, ephemeral=True)
+
+
+bot.tree.add_command(autoclean)
 
 
 @bot.event
