@@ -1758,16 +1758,30 @@ class NickConfirmView(discord.ui.View):
         await interaction.response.edit_message(
             content=f"⏳ Меняю ники: 0/{total}…", embed=None, view=None)
         done = failed = 0
+        errors = {}
+        streak = 0
         for i, (m, new) in enumerate(self.todo, 1):
             member = self.guild.get_member(m.id)
             if member is None:
                 failed += 1
+                errors["участник не найден"] = errors.get("участник не найден", 0) + 1
             else:
                 try:
                     await member.edit(nick=new, reason="Нормализация ников (бот)")
                     done += 1
-                except discord.HTTPException:
+                    streak = 0
+                except discord.Forbidden:
                     failed += 1
+                    streak += 1
+                    errors["нет прав (403)"] = errors.get("нет прав (403)", 0) + 1
+                except discord.HTTPException as e:
+                    failed += 1
+                    streak += 1
+                    key = f"ошибка {e.status}: {e.text[:80]}"
+                    errors[key] = errors.get(key, 0) + 1
+                    print(f"[ники] {member} -> {new!r}: {e.status} {e.code} {e.text}")
+            if streak >= 5:
+                break  # явно системная причина, нет смысла долбить дальше
             if i % 10 == 0:
                 try:
                     await interaction.edit_original_response(content=f"⏳ Меняю ники: {i}/{total}…")
@@ -1777,8 +1791,16 @@ class NickConfirmView(discord.ui.View):
         text = f"✅ Готово: изменено {done}"
         if failed:
             text += f", не удалось {failed}"
+        if streak >= 5:
+            text += f"\n⛔ Остановился после {streak} ошибок подряд, остальные не трогал."
+        if errors:
+            text += "\n**Причины:** " + "; ".join(f"{k} — {v}" for k, v in errors.items())
+            if "нет прав (403)" in errors:
+                text += ("\n\nПроверь: 1) у роли бота включено «Управлять никнеймами»; "
+                         "2) роль бота в списке ролей стоит **выше** ролей участников; "
+                         "3) у бота нет ограничений в настройках сервера.")
         try:
-            await interaction.edit_original_response(content=text)
+            await interaction.edit_original_response(content=text[:1900])
         except discord.HTTPException:
             pass
         log(f"🏷 {interaction.user.mention} привёл(а) ники к формату «Ник | Имя»: изменено {done}, ошибок {failed}")
