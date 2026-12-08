@@ -43,6 +43,11 @@ DEFAULT_SETTINGS = {
     "keep_days": 14,            # сколько дней хранить закрытые сборы до переноса в архив
     "log_channel": None,        # id канала журнала действий
     "nick_auto": False,         # автоматически приводить ники к формату «Ник | Имя»
+    "an_on": False,             # антислив: следить за массовыми киками/банами/удалениями
+    "an_limit": 5,              # сколько действий подряд считается сливом
+    "an_window": 60,            # за сколько секунд
+    "an_action": "strip",       # strip = снять опасные роли, kick = кикнуть, ban = забанить
+    "an_trusted": [],           # id доверенных (их антислив не трогает), список строк
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -2200,6 +2205,236 @@ async def cleanup(interaction: discord.Interaction):
     closed, archived = await run_cleanup()
     await interaction.followup.send(
         f"🧹 Закрыто сборов: {closed}. Перенесено в архив: {archived}.", ephemeral=True)
+
+
+# ---------------- Антислив ----------------
+AN_DANGER = ("administrator", "kick_members", "ban_members", "manage_guild",
+             "manage_roles", "manage_channels")
+AN_ACTIONS = {"strip": "снять опасные роли", "kick": "кикнуть", "ban": "забанить"}
+_an_hits = {}       # (guild_id, user_id, категория) -> [время действий]
+_an_punished = {}   # (guild_id, user_id) -> когда наказан (чтобы не повторяться)
+
+
+def an_category(entry):
+    A = discord.AuditLogAction
+    if entry.action in (A.kick, A.ban, A.member_prune):
+        return "members"
+    if entry.action in (A.channel_delete, A.role_delete):
+        return "structure"
+    return None
+
+
+async def an_alert(guild, text):
+    """Сообщение в журнал (с пингом владельца) и личное сообщение владельцу."""
+    owner_ping = f"<@{guild.owner_id}>"
+    if cfg("log_channel"):
+        try:
+            cid = int(cfg("log_channel"))
+            ch = bot.get_channel(cid) or await bot.fetch_channel(cid)
+            await ch.send(f"🚨 {owner_ping}\n{text}"[:1900],
+                          allowed_mentions=discord.AllowedMentions(users=True))
+        except Exception as e:
+            print("Антислив: не удалось написать в журнал:", e)
+    try:
+        owner = guild.owner or await guild.fetch_member(guild.owner_id)
+        await owner.send(f"🚨 **{guild.name}**\n{text}"[:1900])
+    except Exception as e:
+        print("Антислив: не удалось написать владельцу:", e)
+
+
+async def an_punish(guild, user_id, why):
+    """Наказывает нарушителя. Возвращает текст о том, что получилось."""
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.HTTPException:
+            member = None
+    action = cfg("an_action")
+    me = guild.me
+    reason = f"Антислив: {why}"
+    try:
+        if action == "ban":
+            await guild.ban(discord.Object(id=user_id), reason=reason, delete_message_days=0)
+            return "🔨 Нарушитель забанен."
+        if member is None:
+            return "⚠️ Нарушитель уже не на сервере."
+        if member.top_role >= me.top_role:
+            return "⚠️ Его роль выше или равна роли бота, наказать не могу. Подними роль бота."
+        if action == "kick":
+            await member.kick(reason=reason)
+            return "👢 Нарушитель кикнут."
+        # strip: снимаем только роли с опасными правами
+        danger = [r for r in member.roles
+                  if not r.is_default() and not r.managed and r < me.top_role
+                  and any(getattr(r.permissions, p) for p in AN_DANGER)]
+        if danger:
+            await member.remove_roles(*danger, reason=reason)
+            names = ", ".join(f"`{r.name}`" for r in danger)
+            return f"🧯 Сняты роли: {names}. Вернёшь их вручную, когда разберёшься."
+        if member.bot:
+            await member.kick(reason=reason)
+            return "👢 Бот-нарушитель кикнут (его права идут от интеграции, а не от роли)."
+        return "⚠️ Опасных ролей, которые можно снять, не нашёл (права могут идти от роли выше бота)."
+    except discord.Forbidden:
+        return "⚠️ Не хватило прав. Нужны «Управлять ролями» / «Кикать» / «Банить» и роль бота выше нарушителя."
+    except discord.HTTPException as e:
+        return f"⚠️ Ошибка Discord: {e.status} {e.text[:100]}"
+
+
+@bot.event
+async def on_audit_log_entry_create(entry: discord.AuditLogEntry):
+    if not cfg("an_on"):
+        return
+    cat = an_category(entry)
+    if cat is None:
+        return
+    guild = entry.guild
+    uid = entry.user_id
+    if uid is None or uid == bot.user.id or uid == guild.owner_id:
+        return
+    if str(uid) in cfg("an_trusted"):
+        return
+    key = (guild.id, uid)
+    now = time.time()
+    if now - _an_punished.get(key, 0) < 300:
+        return  # уже наказан, ждём пока всё уляжется
+
+    window, limit = cfg("an_window"), cfg("an_limit")
+    hits = [t for t in _an_hits.get((guild.id, uid, cat), []) if now - t < window]
+    count = 1
+    if entry.action == discord.AuditLogAction.member_prune:
+        count = int(getattr(entry.extra, "members_removed", 1) or 1)
+    hits += [now] * count
+    _an_hits[(guild.id, uid, cat)] = hits
+    if len(hits) < limit:
+        return
+
+    _an_punished[key] = now
+    _an_hits.pop((guild.id, uid, cat), None)
+    what = "кики/баны участников" if cat == "members" else "удаление каналов/ролей"
+    why = f"{len(hits)} действий ({what}) за {window} сек"
+    result = await an_punish(guild, uid, why)
+    text = (f"**АНТИСЛИВ сработал.** <@{uid}> — {why}.\n{result}\n"
+            f"Проверь журнал аудита сервера и при необходимости верни удалённое.")
+    log(f"🚨 Антислив: <@{uid}> {why}")
+    await an_alert(guild, text)
+
+
+def an_embed(guild):
+    trusted = [f"<@{u}>" for u in cfg("an_trusted")]
+    on = cfg("an_on")
+    embed = discord.Embed(
+        title="🛡 Антислив",
+        description=("Следит за журналом аудита. Если один человек за короткое время массово "
+                     "кикает/банит участников или удаляет каналы/роли, бот наказывает его и "
+                     "сообщает владельцу."),
+        color=discord.Color.green() if on else discord.Color.dark_grey())
+    embed.add_field(name="Статус", value="🟢 включён" if on else "⚪ выключен", inline=True)
+    embed.add_field(name="Порог", value=f"{cfg('an_limit')} действий за {cfg('an_window')} сек", inline=True)
+    embed.add_field(name="Наказание", value=AN_ACTIONS[cfg("an_action")], inline=True)
+    embed.add_field(name="Доверенные", value=", ".join(trusted) or "нет (владельца бот не трогает никогда)",
+                    inline=False)
+    me = guild.me
+    miss = []
+    if me:
+        gp = me.guild_permissions
+        if not gp.view_audit_log:
+            miss.append("«Просмотр журнала аудита»")
+        if not gp.manage_roles and cfg("an_action") == "strip":
+            miss.append("«Управлять ролями»")
+        if not gp.kick_members and cfg("an_action") == "kick":
+            miss.append("«Выгонять участников»")
+        if not gp.ban_members and cfg("an_action") == "ban":
+            miss.append("«Банить участников»")
+    if miss:
+        embed.add_field(name="⚠️ Боту не хватает прав", value=", ".join(miss), inline=False)
+    if not cfg("log_channel"):
+        embed.add_field(name="💡 Совет", value="Задай канал журнала в /settings, туда придут тревоги.", inline=False)
+    return embed
+
+
+antinuke = app_commands.Group(
+    name="antinuke", description="Антислив: защита от массовых киков и удалений",
+    guild_only=True, default_permissions=discord.Permissions(administrator=True))
+
+
+def _need_admin(interaction):
+    return is_admin(interaction.user)
+
+
+@antinuke.command(name="status", description="Показать состояние антислива")
+async def an_status(interaction: discord.Interaction):
+    if not _need_admin(interaction):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.send_message(embed=an_embed(interaction.guild), ephemeral=True)
+
+
+@antinuke.command(name="toggle", description="Включить или выключить антислив")
+@app_commands.describe(enabled="Включить?")
+async def an_toggle(interaction: discord.Interaction, enabled: bool):
+    if not _need_admin(interaction):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        data["settings"]["an_on"] = enabled
+        save()
+    log(f"🛡 {interaction.user.mention} {'включил(а)' if enabled else 'выключил(а)'} антислив")
+    await interaction.response.send_message(embed=an_embed(interaction.guild), ephemeral=True)
+
+
+@antinuke.command(name="set", description="Настроить порог и наказание")
+@app_commands.rename(limit="порог", window="секунд", action="наказание")
+@app_commands.describe(limit="Сколько действий считается сливом (2-50)",
+                       window="За сколько секунд (10-600)",
+                       action="Что делать с нарушителем")
+@app_commands.choices(action=[
+    app_commands.Choice(name="Снять опасные роли", value="strip"),
+    app_commands.Choice(name="Кикнуть", value="kick"),
+    app_commands.Choice(name="Забанить", value="ban"),
+])
+async def an_set(interaction: discord.Interaction,
+                 limit: app_commands.Range[int, 2, 50] = None,
+                 window: app_commands.Range[int, 10, 600] = None,
+                 action: app_commands.Choice[str] = None):
+    if not _need_admin(interaction):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        if limit is not None:
+            data["settings"]["an_limit"] = limit
+        if window is not None:
+            data["settings"]["an_window"] = window
+        if action is not None:
+            data["settings"]["an_action"] = action.value
+        save()
+    log(f"🛡 {interaction.user.mention} изменил(а) настройки антислива")
+    await interaction.response.send_message(embed=an_embed(interaction.guild), ephemeral=True)
+
+
+@antinuke.command(name="trust", description="Добавить доверенного (антислив его не трогает)")
+@app_commands.rename(user="участник")
+async def an_trust(interaction: discord.Interaction, user: discord.Member):
+    if not _need_admin(interaction):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        data["settings"]["an_trusted"] = sorted(set(cfg("an_trusted")) | {str(user.id)})
+        save()
+    log(f"🛡 {interaction.user.mention} добавил(а) {user.mention} в доверенные антислива")
+    await interaction.response.send_message(embed=an_embed(interaction.guild), ephemeral=True)
+
+
+@antinuke.command(name="untrust", description="Убрать из доверенных")
+@app_commands.rename(user="участник")
+async def an_untrust(interaction: discord.Interaction, user: discord.Member):
+    if not _need_admin(interaction):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        data["settings"]["an_trusted"] = [u for u in cfg("an_trusted") if u != str(user.id)]
+        save()
+    log(f"🛡 {interaction.user.mention} убрал(а) {user.mention} из доверенных антислива")
+    await interaction.response.send_message(embed=an_embed(interaction.guild), ephemeral=True)
+
+
+bot.tree.add_command(antinuke)
 
 
 @bot.event
