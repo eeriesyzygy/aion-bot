@@ -16,6 +16,9 @@ from discord.ext import commands, tasks
 # Многое из этого теперь меняется командой /settings, а здесь лежат значения по умолчанию.
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
+STRUCT_FILE = "structure_backup.json"   # копии ролей и каналов сервера
+STRUCT_KEEP = 5                 # сколько последних копий структуры хранить
+RAID_TIMEOUT_MIN = 60           # на сколько минут мутить участников рейда
 VERSION = 4                     # версия формата данных (для разовых обновлений)
 PARTY_SIZE = 5
 MAX_PARTIES = 20                # максимум пачек в одном сборе (20 пачек = 100 человек)
@@ -48,6 +51,12 @@ DEFAULT_SETTINGS = {
     "an_window": 60,            # за сколько секунд
     "an_action": "strip",       # strip = снять опасные роли, kick = кикнуть, ban = забанить
     "an_trusted": [],           # id доверенных (их антислив не трогает), список строк
+    "raid_on": False,           # защита от рейда: массовый заход новых аккаунтов
+    "raid_limit": 8,            # сколько заходов подряд считается рейдом
+    "raid_window": 30,          # за сколько секунд
+    "raid_action": "timeout",   # alert = только сообщить, timeout = мут на час, kick, ban
+    "raid_minutes": 10,         # сколько минут держится режим рейда после срабатывания
+    "struct_auto": True,        # автоматические копии структуры сервера (роли и каналы)
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -1244,6 +1253,7 @@ class Bot(commands.Bot):
         reminder_loop.start()
         cleanup_loop.start()
         backup_loop.start()
+        struct_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
                 await refresh_panels()
@@ -1919,6 +1929,10 @@ async def autonormalize(member):
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    try:
+        await raid_check(member)
+    except Exception as e:
+        print("Ошибка защиты от рейда:", e)
     await autonormalize(member)
 
 
@@ -2435,6 +2449,475 @@ async def an_untrust(interaction: discord.Interaction, user: discord.Member):
 
 
 bot.tree.add_command(antinuke)
+
+
+# ---------------- Копия структуры сервера ----------------
+def _load_struct():
+    if os.path.exists(STRUCT_FILE):
+        try:
+            with open(STRUCT_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print("Не удалось прочитать копии структуры:", e)
+    return {}
+
+
+def _save_struct(all_snaps):
+    with open(STRUCT_FILE, "w", encoding="utf-8") as f:
+        json.dump(all_snaps, f, ensure_ascii=False)
+
+
+def struct_snapshot(guild):
+    """Снимок ролей и каналов сервера (то, что нужно для восстановления)."""
+    roles = [{"id": r.id, "name": r.name, "color": r.color.value, "hoist": r.hoist,
+              "mentionable": r.mentionable, "perms": r.permissions.value, "pos": r.position}
+             for r in guild.roles if not r.is_default() and not r.managed]
+    channels = []
+    for c in guild.channels:
+        if isinstance(c, discord.Thread):
+            continue
+        ows = []
+        for target, ow in c.overwrites.items():
+            allow, deny = ow.pair()
+            if isinstance(target, discord.Role):
+                ows.append({"t": "role", "id": target.id, "name": target.name,
+                            "allow": allow.value, "deny": deny.value})
+            else:
+                ows.append({"t": "member", "id": target.id, "name": str(target),
+                            "allow": allow.value, "deny": deny.value})
+        channels.append({
+            "id": c.id, "name": c.name, "type": c.type.name, "pos": c.position,
+            "cat": c.category.name if c.category else None,
+            "topic": getattr(c, "topic", None), "nsfw": getattr(c, "nsfw", False),
+            "slow": getattr(c, "slowmode_delay", 0) or 0,
+            "bitrate": getattr(c, "bitrate", None), "limit": getattr(c, "user_limit", None),
+            "ows": ows})
+    return {"ts": int(time.time()), "guild": guild.name, "roles": roles, "channels": channels}
+
+
+def struct_store(guild, force=False):
+    """Сохраняет снимок. Возвращает (сохранён ли, пояснение)."""
+    snap = struct_snapshot(guild)
+    all_snaps = _load_struct()
+    snaps = all_snaps.get(str(guild.id), [])
+    if not force and snaps:
+        prev = snaps[0]
+        before = len(prev["roles"]) + len(prev["channels"])
+        now_n = len(snap["roles"]) + len(snap["channels"])
+        if before >= 10 and now_n < before * 0.7:
+            return False, (f"в структуре резко стало меньше элементов ({before} → {now_n}), "
+                           f"прежнюю копию не затираю")
+    snaps.insert(0, snap)
+    all_snaps[str(guild.id)] = snaps[:STRUCT_KEEP]
+    _save_struct(all_snaps)
+    return True, f"ролей: {len(snap['roles'])}, каналов: {len(snap['channels'])}"
+
+
+def struct_diff(guild, snap):
+    """Чего из снимка сейчас нет на сервере: (роли, каналы)."""
+    have_roles = {r.name for r in guild.roles}
+    miss_roles = [r for r in snap["roles"] if r["name"] not in have_roles]
+    have_ch = {(c.type.name, c.name, c.category.name if c.category else None)
+               for c in guild.channels if not isinstance(c, discord.Thread)}
+    miss_ch = [c for c in snap["channels"] if (c["type"], c["name"], c["cat"]) not in have_ch]
+    return miss_roles, miss_ch
+
+
+def _fmt_ts(ts):
+    return f"<t:{ts}:f>"
+
+
+@tasks.loop(hours=6)
+async def struct_loop():
+    if not cfg("struct_auto"):
+        return
+    # после срабатывания антислива сутки не делаем авто-копии, чтобы не затереть хорошую
+    if any(time.time() - t < 86400 for t in _an_punished.values()):
+        return
+    for guild in bot.guilds:
+        try:
+            ok, info = struct_store(guild)
+            if not ok:
+                await an_alert(guild, f"⚠️ Авто-копия структуры пропущена: {info}.")
+        except Exception as e:
+            print("Ошибка копии структуры:", e)
+
+
+@struct_loop.before_loop
+async def before_struct_loop():
+    await bot.wait_until_ready()
+
+
+async def struct_restore(guild, snap, progress=None):
+    """Создаёт недостающие роли и каналы. Возвращает (создано_ролей, создано_каналов, ошибки)."""
+    errors = []
+    made_roles = made_ch = 0
+    miss_roles, miss_ch = struct_diff(guild, snap)
+    me = guild.me
+    id_to_name = {r["id"]: r["name"] for r in snap["roles"]}
+    old_id_to_new = {}
+
+    # роли
+    for r in sorted(miss_roles, key=lambda x: x["pos"]):
+        try:
+            new = await guild.create_role(
+                name=r["name"], permissions=discord.Permissions(r["perms"]),
+                color=discord.Color(r["color"]), hoist=r["hoist"], mentionable=r["mentionable"],
+                reason="Восстановление структуры (бот)")
+            made_roles += 1
+            old_id_to_new[r["id"]] = new
+            try:
+                await new.edit(position=max(1, min(r["pos"], me.top_role.position - 1)))
+            except discord.HTTPException:
+                pass
+        except discord.HTTPException as e:
+            errors.append(f"роль {r['name']}: {e.status}")
+        await asyncio.sleep(0.5)
+
+    def build_overwrites(ows):
+        result = {}
+        for o in ows:
+            if o["t"] == "role":
+                if o["id"] == guild.id:
+                    target = guild.default_role
+                else:
+                    target = old_id_to_new.get(o["id"]) or discord.utils.get(
+                        guild.roles, name=o["name"])
+            else:
+                target = guild.get_member(o["id"])
+            if target is None:
+                continue
+            result[target] = discord.PermissionOverwrite.from_pair(
+                discord.Permissions(o["allow"]), discord.Permissions(o["deny"]))
+        return result
+
+    # категории, потом остальные каналы
+    cats = {c.name: c for c in guild.categories}
+    ordered = sorted(miss_ch, key=lambda c: (c["type"] != "category", c["pos"]))
+    total = len(ordered)
+    for i, c in enumerate(ordered, 1):
+        ows = build_overwrites(c["ows"])
+        cat = cats.get(c["cat"]) if c["cat"] else None
+        reason = "Восстановление структуры (бот)"
+        try:
+            t = c["type"]
+            if t == "category":
+                ch = await guild.create_category(c["name"], overwrites=ows, reason=reason)
+                cats[c["name"]] = ch
+            elif t in ("text", "news"):
+                try:
+                    ch = await guild.create_text_channel(
+                        c["name"], category=cat, topic=c["topic"], nsfw=c["nsfw"],
+                        slowmode_delay=c["slow"], overwrites=ows, news=(t == "news"), reason=reason)
+                except discord.HTTPException:
+                    ch = await guild.create_text_channel(
+                        c["name"], category=cat, topic=c["topic"], nsfw=c["nsfw"],
+                        slowmode_delay=c["slow"], overwrites=ows, reason=reason)
+            elif t == "voice":
+                try:
+                    ch = await guild.create_voice_channel(
+                        c["name"], category=cat, bitrate=c["bitrate"] or 64000,
+                        user_limit=c["limit"] or 0, overwrites=ows, reason=reason)
+                except discord.HTTPException:
+                    ch = await guild.create_voice_channel(
+                        c["name"], category=cat, overwrites=ows, reason=reason)
+            elif t == "stage_voice":
+                ch = await guild.create_stage_channel(c["name"], category=cat, overwrites=ows, reason=reason)
+            elif t in ("forum", "media"):
+                ch = await guild.create_forum(c["name"], category=cat, topic=c["topic"] or "",
+                                              overwrites=ows, reason=reason)
+            else:
+                continue
+            made_ch += 1
+            old_id_to_new[c["id"]] = ch
+        except discord.HTTPException as e:
+            errors.append(f"канал {c['name']}: {e.status}")
+        if progress and i % 5 == 0:
+            await progress(i, total)
+        await asyncio.sleep(0.6)
+
+    # у бота могли храниться id старых каналов (журнал): переносим на новые
+    old_log = cfg("log_channel")
+    if old_log and int(old_log) in old_id_to_new:
+        async with lock:
+            data["settings"]["log_channel"] = str(old_id_to_new[int(old_log)].id)
+            save()
+    return made_roles, made_ch, errors
+
+
+class StructRestoreView(discord.ui.View):
+    def __init__(self, guild, snap):
+        super().__init__(timeout=180)
+        self.guild, self.snap = guild, snap
+
+    @discord.ui.button(label="Восстановить", style=discord.ButtonStyle.danger, emoji="♻️")
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="⏳ Восстанавливаю…", embed=None, view=None)
+
+        async def progress(i, total):
+            try:
+                await interaction.edit_original_response(content=f"⏳ Каналы: {i}/{total}…")
+            except discord.HTTPException:
+                pass
+
+        roles, chans, errors = await struct_restore(self.guild, self.snap, progress)
+        text = f"✅ Создано ролей: {roles}, каналов: {chans}."
+        if errors:
+            text += f"\nОшибки ({len(errors)}): " + "; ".join(errors[:8])
+        text += ("\n\nСообщения и история каналов не восстанавливаются. Панель сборов создай заново "
+                 "командой /panel. Роли участникам нужно выдать заново.")
+        try:
+            await interaction.edit_original_response(content=text[:1900])
+        except discord.HTTPException:
+            pass
+        log(f"♻️ {interaction.user.mention} восстановил(а) структуру: ролей {roles}, каналов {chans}")
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", embed=None, view=None)
+
+
+structure = app_commands.Group(
+    name="structure", description="Копия ролей и каналов сервера",
+    guild_only=True, default_permissions=discord.Permissions(administrator=True))
+
+
+@structure.command(name="save", description="Сделать копию ролей и каналов сейчас")
+async def st_save(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    ok, info = struct_store(interaction.guild, force=True)
+    raw = json.dumps(struct_snapshot(interaction.guild), ensure_ascii=False, indent=1).encode("utf-8")
+    f = discord.File(io.BytesIO(raw), filename=f"structure_{now_dt().strftime('%Y-%m-%d_%H-%M')}.json")
+    log(f"♻️ {interaction.user.mention} сделал(а) копию структуры ({info})")
+    await interaction.response.send_message(f"✅ Копия сохранена ({info}).", file=f, ephemeral=True)
+
+
+@structure.command(name="list", description="Показать сохранённые копии структуры")
+async def st_list(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    snaps = _load_struct().get(str(interaction.guild.id), [])
+    auto = "включены" if cfg("struct_auto") else "выключены"
+    lines = [f"**{i}.** {_fmt_ts(s['ts'])} — ролей {len(s['roles'])}, каналов {len(s['channels'])}"
+             for i, s in enumerate(snaps, 1)]
+    embed = discord.Embed(title="♻️ Копии структуры", color=discord.Color.blurple(),
+                          description="\n".join(lines) or "Копий пока нет. Используй /structure save.")
+    embed.add_field(name="Авто-копии (каждые 6 часов)", value=auto, inline=False)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@structure.command(name="auto", description="Включить или выключить авто-копии")
+async def st_auto(interaction: discord.Interaction, enabled: bool):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        data["settings"]["struct_auto"] = enabled
+        save()
+    await interaction.response.send_message(
+        "Авто-копии " + ("включены." if enabled else "выключены."), ephemeral=True)
+
+
+@structure.command(name="restore", description="Вернуть удалённые роли и каналы из копии")
+@app_commands.rename(num="номер")
+@app_commands.describe(num="Номер копии из /structure list (1 = самая новая)")
+async def st_restore(interaction: discord.Interaction, num: app_commands.Range[int, 1, 20] = 1):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    snaps = _load_struct().get(str(interaction.guild.id), [])
+    if num > len(snaps):
+        return await interaction.response.send_message("Такой копии нет. Смотри /structure list.", ephemeral=True)
+    snap = snaps[num - 1]
+    miss_roles, miss_ch = struct_diff(interaction.guild, snap)
+    if not miss_roles and not miss_ch:
+        return await interaction.response.send_message("Всё из этой копии уже на месте. ✅", ephemeral=True)
+    me = interaction.guild.me
+    warn = ""
+    if not me.guild_permissions.manage_roles or not me.guild_permissions.manage_channels:
+        warn = "\n⚠️ Боту нужны права «Управлять ролями» и «Управлять каналами»."
+    embed = discord.Embed(
+        title="Восстановить из копии?", color=discord.Color.orange(),
+        description=(f"Копия от {_fmt_ts(snap['ts'])}.\nНе хватает **{len(miss_roles)}** ролей и "
+                     f"**{len(miss_ch)}** каналов.{warn}"))
+    if miss_roles:
+        embed.add_field(name="Роли", value=", ".join(r["name"] for r in miss_roles)[:1000], inline=False)
+    if miss_ch:
+        embed.add_field(name="Каналы", value=", ".join(c["name"] for c in miss_ch)[:1000], inline=False)
+    await interaction.response.send_message(
+        embed=embed, view=StructRestoreView(interaction.guild, snap), ephemeral=True)
+
+
+bot.tree.add_command(structure)
+
+
+# ---------------- Защита от рейда ----------------
+RAID_ACTIONS = {"alert": "только сообщить", "timeout": f"мут на {RAID_TIMEOUT_MIN} мин",
+                "kick": "кикнуть", "ban": "забанить"}
+_raid_joins = {}    # guild_id -> [(время, user_id)]
+_raid_state = {}    # guild_id -> {"until": ts, "count": n}
+
+
+async def raid_apply(member):
+    """Применяет выбранное действие к участнику рейда. Возвращает True при успехе."""
+    action = cfg("raid_action")
+    if action == "alert":
+        return True
+    try:
+        reason = "Защита от рейда (бот)"
+        if action == "timeout":
+            await member.timeout(timedelta(minutes=RAID_TIMEOUT_MIN), reason=reason)
+        elif action == "kick":
+            await member.kick(reason=reason)
+        elif action == "ban":
+            await member.ban(reason=reason, delete_message_days=0)
+        return True
+    except discord.HTTPException:
+        return False
+
+
+async def raid_end_notice(guild, until):
+    await asyncio.sleep(max(1, until - time.time()))
+    st = _raid_state.get(guild.id)
+    if st and st["until"] == until:
+        _raid_state.pop(guild.id, None)
+        await an_alert(guild, f"✅ Режим рейда завершён. Всего обработано заходов: {st['count']}.")
+
+
+async def raid_check(member):
+    if not cfg("raid_on") or member.bot:
+        return
+    guild = member.guild
+    now = time.time()
+    st = _raid_state.get(guild.id)
+    if st and st["until"] > now:           # режим рейда уже идёт
+        st["count"] += 1
+        await raid_apply(member)
+        return
+
+    joins = [(t, u) for t, u in _raid_joins.get(guild.id, []) if now - t < cfg("raid_window")]
+    joins.append((now, member.id))
+    _raid_joins[guild.id] = joins
+    if len(joins) < cfg("raid_limit"):
+        return
+
+    until = now + cfg("raid_minutes") * 60
+    _raid_state[guild.id] = {"until": until, "count": len(joins)}
+    _raid_joins.pop(guild.id, None)
+    done = 0
+    young = 0
+    for _, uid in joins:
+        m = guild.get_member(uid)
+        if m is None:
+            continue
+        if (discord.utils.utcnow() - m.created_at).days < 7:
+            young += 1
+        if await raid_apply(m):
+            done += 1
+    window = cfg("raid_window")
+    text = (f"**РЕЙД обнаружен.** {len(joins)} заходов за {window} сек "
+            f"(из них аккаунтов младше 7 дней: {young}).\n"
+            f"Действие: {RAID_ACTIONS[cfg('raid_action')]}, применено к {done}.\n"
+            f"Режим рейда активен {cfg('raid_minutes')} мин: все новые участники получают то же действие.")
+    if cfg("raid_action") == "timeout":
+        text += "\nСнять мут вручную можно в профиле участника («Снять тайм-аут»)."
+    log(f"🚨 Рейд: {len(joins)} заходов за {window} сек")
+    await an_alert(guild, text)
+    t = asyncio.create_task(raid_end_notice(guild, until))
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+
+
+def raid_embed(guild):
+    on = cfg("raid_on")
+    st = _raid_state.get(guild.id)
+    active = st and st["until"] > time.time()
+    embed = discord.Embed(
+        title="🛡 Защита от рейда",
+        description=("Если за короткое время заходит много новых участников, бот включает режим "
+                     "рейда, применяет выбранное действие и сообщает владельцу."),
+        color=(discord.Color.red() if active else discord.Color.green() if on else discord.Color.dark_grey()))
+    embed.add_field(name="Статус", value="🔴 РЕЙД идёт" if active else ("🟢 включена" if on else "⚪ выключена"),
+                    inline=True)
+    embed.add_field(name="Порог", value=f"{cfg('raid_limit')} заходов за {cfg('raid_window')} сек", inline=True)
+    embed.add_field(name="Действие", value=RAID_ACTIONS[cfg("raid_action")], inline=True)
+    embed.add_field(name="Длительность режима", value=f"{cfg('raid_minutes')} мин", inline=True)
+    me = guild.me
+    need = {"timeout": ("moderate_members", "«Модерировать участников»"),
+            "kick": ("kick_members", "«Выгонять участников»"),
+            "ban": ("ban_members", "«Банить участников»")}.get(cfg("raid_action"))
+    if me and need and not getattr(me.guild_permissions, need[0]):
+        embed.add_field(name="⚠️ Боту не хватает права", value=need[1], inline=False)
+    if not cfg("log_channel"):
+        embed.add_field(name="💡 Совет", value="Задай канал журнала в /settings, туда придут тревоги.", inline=False)
+    return embed
+
+
+raid = app_commands.Group(
+    name="raid", description="Защита от рейда: массовый заход аккаунтов",
+    guild_only=True, default_permissions=discord.Permissions(administrator=True))
+
+
+@raid.command(name="status", description="Показать состояние защиты от рейда")
+async def raid_status(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.send_message(embed=raid_embed(interaction.guild), ephemeral=True)
+
+
+@raid.command(name="toggle", description="Включить или выключить защиту от рейда")
+async def raid_toggle(interaction: discord.Interaction, enabled: bool):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        data["settings"]["raid_on"] = enabled
+        save()
+    log(f"🛡 {interaction.user.mention} {'включил(а)' if enabled else 'выключил(а)'} защиту от рейда")
+    await interaction.response.send_message(embed=raid_embed(interaction.guild), ephemeral=True)
+
+
+@raid.command(name="set", description="Настроить порог и действие")
+@app_commands.rename(limit="порог", window="секунд", action="действие", minutes="минут")
+@app_commands.describe(limit="Сколько заходов считается рейдом (3-100)",
+                       window="За сколько секунд (5-300)",
+                       action="Что делать с участниками рейда",
+                       minutes="Сколько минут держится режим рейда (1-120)")
+@app_commands.choices(action=[
+    app_commands.Choice(name="Только сообщить", value="alert"),
+    app_commands.Choice(name=f"Мут на {RAID_TIMEOUT_MIN} минут", value="timeout"),
+    app_commands.Choice(name="Кикнуть", value="kick"),
+    app_commands.Choice(name="Забанить", value="ban"),
+])
+async def raid_set(interaction: discord.Interaction,
+                   limit: app_commands.Range[int, 3, 100] = None,
+                   window: app_commands.Range[int, 5, 300] = None,
+                   action: app_commands.Choice[str] = None,
+                   minutes: app_commands.Range[int, 1, 120] = None):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        for key, val in (("raid_limit", limit), ("raid_window", window), ("raid_minutes", minutes)):
+            if val is not None:
+                data["settings"][key] = val
+        if action is not None:
+            data["settings"]["raid_action"] = action.value
+        save()
+    log(f"🛡 {interaction.user.mention} изменил(а) настройки защиты от рейда")
+    await interaction.response.send_message(embed=raid_embed(interaction.guild), ephemeral=True)
+
+
+@raid.command(name="end", description="Выключить режим рейда досрочно")
+async def raid_end(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    st = _raid_state.pop(interaction.guild.id, None)
+    _raid_joins.pop(interaction.guild.id, None)
+    await interaction.response.send_message(
+        "Режим рейда выключен." if st else "Режим рейда сейчас не активен.", ephemeral=True)
+    if st:
+        log(f"🛡 {interaction.user.mention} досрочно завершил(а) режим рейда")
+
+
+bot.tree.add_command(raid)
 
 
 @bot.event
