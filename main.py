@@ -31,6 +31,8 @@ REMINDER_GRACE = 120            # секунд: если окно напомин
 AUTO_CLOSE_HOURS = 6            # через сколько часов после начала сбор закрывается сам
 ARCHIVE_KEEP_DAYS = 90          # сколько дней хранить краткую запись в архиве
 BACKUP_EVERY_DAYS = 7           # как часто присылать автокопию
+NICK_PLACEHOLDER = "Ник | Имя"  # что ставить тем, у кого на сервере нет ника
+MAX_NICK = 32                   # максимальная длина ника в Discord
 
 DEFAULT_SETTINGS = {
     "registrar_role": None,     # id роли; None = искать по названию REGISTRAR_ROLE
@@ -40,6 +42,7 @@ DEFAULT_SETTINGS = {
     "default_subs": 5,          # мест в замене по умолчанию
     "keep_days": 14,            # сколько дней хранить закрытые сборы до переноса в архив
     "log_channel": None,        # id канала журнала действий
+    "nick_auto": False,         # автоматически приводить ники к формату «Ник | Имя»
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -1219,7 +1222,7 @@ async def before_backup_loop():
 class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
-        intents.members = True  # нужен для /balance и ручного управления составом
+        intents.members = True  # нужен для /balance, ручного управления составом и ников
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
@@ -1630,6 +1633,274 @@ async def balance(interaction: discord.Interaction):
         allowed_mentions=discord.AllowedMentions.none())
 
 
+# ---------------- Ники: «Ник | Имя» ----------------
+_BAR = r"[|¦｜│┃∣]"
+
+
+def split_nick(text):
+    """Делит строку на (ник, имя) по разделителю. Если разделителя нет, имя пустое."""
+    text = re.sub(r"\s+", " ", text).strip()
+    # 1) вертикальная черта и похожие знаки: «Ник|Имя», «Ник | Имя»
+    m = re.search(rf"\s*{_BAR}\s*", text)
+    if m:
+        nick = text[:m.start()].strip()
+        name = re.sub(rf"\s*{_BAR}\s*", " ", text[m.end():]).strip()
+        return nick, name
+    # 2) слэш, длинное тире или дефис с пробелами: «Ник / Имя», «Ник — Имя», «Ник - Имя»
+    #    (дефис без пробелов, как в «Anna-Maria», разделителем не считается)
+    m = re.search(r"\s+[-–—/\\]+\s+|\s*[/\\–—]+\s*", text)
+    if m:
+        return text[:m.start()].strip(), text[m.end():].strip()
+    # 3) имя в круглых скобках в конце: «Ник (Имя)»
+    m = re.fullmatch(r"(.+?)\s*\(\s*(.*?)\s*\)", text)
+    if m:
+        return m[1].strip(), m[2].strip()
+    return text, ""
+
+
+def format_nick(nick, name):
+    """Собирает «Ник | Имя» (или «Ник |»), не превышая лимит Discord."""
+    nick, name = nick.strip(), name.strip()
+    if not name:
+        return nick[:MAX_NICK - 2].rstrip() + " |"
+    if len(nick) + len(name) + 3 > MAX_NICK:
+        if len(nick) > MAX_NICK - 8:
+            nick = nick[:MAX_NICK - 8].rstrip()
+        name = name[:MAX_NICK - len(nick) - 3].rstrip()
+    return f"{nick} | {name}"
+
+
+def normalize_nick(raw):
+    """Приводит ник к виду «Ник | Имя». Если ника нет вообще, возвращает шаблон."""
+    if raw is None or not raw.strip():
+        return NICK_PLACEHOLDER
+    nick, name = split_nick(raw)
+    if not nick and not name:
+        return NICK_PLACEHOLDER
+    if not nick:
+        nick = "Ник"
+    return format_nick(nick, name)
+
+
+def can_manage(guild, member):
+    """Может ли бот менять ник этому участнику (не владелец и роль ниже роли бота)."""
+    me = guild.me
+    if me is None or member.id == guild.owner_id:
+        return False
+    return member.top_role < me.top_role
+
+
+def short(text, limit=28):
+    text = (text or "").replace("`", "'")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def nick_plan(guild):
+    """Возвращает (сколько уже в формате, [(участник, новый ник)], сколько нельзя изменить)."""
+    ok = 0
+    todo = []
+    blocked = 0
+    for m in guild.members:
+        if m.bot:
+            continue
+        new = normalize_nick(m.nick)
+        if new == m.nick:
+            ok += 1
+        elif can_manage(guild, m):
+            todo.append((m, new))
+        else:
+            blocked += 1
+    todo.sort(key=lambda t: (t[0].nick or "").lower())
+    return ok, todo, blocked
+
+
+def nick_embed(guild, plan):
+    ok, todo, blocked = plan
+    no_nick = sum(1 for m, _ in todo if m.nick is None)
+    auto = "включена" if cfg("nick_auto") else "выключена"
+    embed = discord.Embed(
+        title="🏷 Нормализация ников",
+        description=(f"Формат: **Ник | Имя**\n"
+                     f"Только ник: `Ник |`\n"
+                     f"Нет ника вообще: `{NICK_PLACEHOLDER}`\n\n"
+                     f"🤖 Авто-нормализация: **{auto}**"),
+        color=discord.Color.blurple())
+    embed.add_field(name="✅ Уже в формате", value=str(ok), inline=True)
+    embed.add_field(name="✏️ Будет изменено", value=f"{len(todo)}\n(без ника: {no_nick})", inline=True)
+    embed.add_field(name="🚫 Не могу изменить", value=f"{blocked}\n(владелец или роль выше бота)", inline=True)
+    if todo:
+        lines = [f"`{short(m.nick or '—')}` → `{short(new)}`" for m, new in todo[:10]]
+        embed.add_field(name="Примеры", value="\n".join(lines)[:1000], inline=False)
+    me = guild.me
+    if me and not me.guild_permissions.manage_nicknames:
+        embed.add_field(
+            name="⚠️ Нет права",
+            value="У бота нет права «Управлять никнеймами». Выдай его роли бота.", inline=False)
+    return embed
+
+
+class NickConfirmView(discord.ui.View):
+    """Подтверждение массового изменения ников."""
+
+    def __init__(self, guild, todo):
+        super().__init__(timeout=120)
+        self.guild = guild
+        self.todo = todo
+        yes = discord.ui.Button(label=f"Да, изменить ({len(todo)})", style=discord.ButtonStyle.danger, emoji="✅")
+        yes.callback = self.on_yes
+        no = discord.ui.Button(label="Отмена", style=discord.ButtonStyle.secondary)
+        no.callback = self.on_no
+        self.add_item(yes)
+        self.add_item(no)
+
+    async def on_yes(self, interaction: discord.Interaction):
+        total = len(self.todo)
+        await interaction.response.edit_message(
+            content=f"⏳ Меняю ники: 0/{total}…", embed=None, view=None)
+        done = failed = 0
+        for i, (m, new) in enumerate(self.todo, 1):
+            member = self.guild.get_member(m.id)
+            if member is None:
+                failed += 1
+            else:
+                try:
+                    await member.edit(nick=new, reason="Нормализация ников (бот)")
+                    done += 1
+                except discord.HTTPException:
+                    failed += 1
+            if i % 10 == 0:
+                try:
+                    await interaction.edit_original_response(content=f"⏳ Меняю ники: {i}/{total}…")
+                except discord.HTTPException:
+                    pass
+            await asyncio.sleep(0.6)
+        text = f"✅ Готово: изменено {done}"
+        if failed:
+            text += f", не удалось {failed}"
+        try:
+            await interaction.edit_original_response(content=text)
+        except discord.HTTPException:
+            pass
+        log(f"🏷 {interaction.user.mention} привёл(а) ники к формату «Ник | Имя»: изменено {done}, ошибок {failed}")
+
+    async def on_no(self, interaction: discord.Interaction):
+        view = NicksView(self.guild)
+        await interaction.response.edit_message(content=None, embed=view.embed, view=view)
+
+
+class NicksView(discord.ui.View):
+    """Предпросмотр нормализации ников и управление автоматическим режимом."""
+
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+        self.plan = nick_plan(guild)
+        self.embed = nick_embed(guild, self.plan)
+        todo = self.plan[1]
+
+        apply_btn = discord.ui.Button(
+            label=f"Привести все ники ({len(todo)})", style=discord.ButtonStyle.success,
+            emoji="✅", disabled=not todo, row=0)
+        apply_btn.callback = self.on_apply
+        on = bool(cfg("nick_auto"))
+        auto_btn = discord.ui.Button(
+            label="Авто: включено" if on else "Авто: выключено",
+            style=discord.ButtonStyle.primary if on else discord.ButtonStyle.secondary,
+            emoji="🤖", row=0)
+        auto_btn.callback = self.on_auto
+        refresh_btn = discord.ui.Button(label="Обновить", emoji="🔄", row=1)
+        refresh_btn.callback = self.on_refresh
+        for b in (apply_btn, auto_btn, refresh_btn):
+            self.add_item(b)
+
+    async def on_apply(self, interaction: discord.Interaction):
+        todo = self.plan[1]
+        embed = discord.Embed(
+            title="Подтверди изменение ников",
+            description=(f"Бот изменит ники у **{len(todo)}** участников на формат **Ник | Имя**.\n"
+                         f"Это займёт примерно {max(1, round(len(todo) * 0.7 / 60))} мин."),
+            color=discord.Color.orange())
+        await interaction.response.edit_message(
+            embed=embed, view=NickConfirmView(self.guild, todo))
+
+    async def on_auto(self, interaction: discord.Interaction):
+        async with lock:
+            data["settings"]["nick_auto"] = not cfg("nick_auto")
+            save()
+        state = "включил(а)" if cfg("nick_auto") else "выключил(а)"
+        log(f"🏷 {interaction.user.mention} {state} автонормализацию ников")
+        view = NicksView(self.guild)
+        await interaction.response.edit_message(embed=view.embed, view=view)
+
+    async def on_refresh(self, interaction: discord.Interaction):
+        view = NicksView(self.guild)
+        await interaction.response.edit_message(embed=view.embed, view=view)
+
+
+@bot.tree.command(name="nicks", description="Привести ники участников к формату «Ник | Имя»")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def nicks(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    view = NicksView(interaction.guild)
+    await interaction.response.send_message(embed=view.embed, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="nick", description="Поставить себе ник в формате «Ник | Имя»")
+@app_commands.guild_only()
+@app_commands.rename(nick="ник", name="имя")
+@app_commands.describe(nick="Твой игровой ник", name="Твоё имя (необязательно)")
+async def nick_cmd(interaction: discord.Interaction, nick: str, name: str = ""):
+    def clean(s):
+        return re.sub(rf"\s*{_BAR}\s*", " ", s).strip()
+
+    nick, name = clean(nick), clean(name)
+    if not nick:
+        return await interaction.response.send_message("Укажи ник.", ephemeral=True)
+    new = format_nick(nick, name)
+    member = interaction.user
+    if not can_manage(interaction.guild, member):
+        return await interaction.response.send_message(
+            f"Я не могу менять твой ник (ты владелец сервера или твоя роль выше моей). "
+            f"Поставь вручную: `{new}`", ephemeral=True)
+    try:
+        await member.edit(nick=new, reason="Ник в формате «Ник | Имя»")
+    except discord.HTTPException:
+        return await interaction.response.send_message(
+            f"Не получилось изменить ник. Поставь вручную: `{new}`", ephemeral=True)
+    log(f"🏷 {member.mention} сменил(а) ник на `{short(new)}`")
+    await interaction.response.send_message(f"✅ Теперь твой ник: **{new}**", ephemeral=True)
+
+
+async def autonormalize(member):
+    """Если включён авто-режим, приводит ник участника к формату «Ник | Имя»."""
+    if not cfg("nick_auto") or member.bot:
+        return
+    if not can_manage(member.guild, member):
+        return
+    new = normalize_nick(member.nick)
+    if new == member.nick:
+        return
+    old = member.nick
+    try:
+        await member.edit(nick=new, reason="Автонормализация ника (бот)")
+    except discord.HTTPException:
+        return
+    log(f"🏷 Ник <@{member.id}>: `{short(old or '—')}` → `{short(new)}`")
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    await autonormalize(member)
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if before.nick != after.nick:
+        await autonormalize(after)
+
+
 # ---------------- Настройки ----------------
 def settings_embed(guild):
     s = data["settings"]
@@ -1659,6 +1930,9 @@ def settings_embed(guild):
     embed.add_field(name="Мест в замене по умолчанию", value=str(s["default_subs"]), inline=True)
     embed.add_field(name="Хранить закрытые сборы", value=f"{s['keep_days']} дн. (потом в архив)", inline=True)
     embed.add_field(name="Автокопии", value=f"получателей: {len(data['backup_users'])}", inline=True)
+    embed.add_field(
+        name="Авто-ники «Ник | Имя»",
+        value="включены" if s.get("nick_auto") else "выключены (включаются в /nicks)", inline=True)
     return embed
 
 
