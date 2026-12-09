@@ -604,14 +604,18 @@ class RetryView(discord.ui.View):
 
 
 class EditModal(discord.ui.Modal):
-    """Изменение мест в уже созданном сборе."""
+    """Изменение открытого сбора: время, места, замена и комментарий."""
 
     def __init__(self, message, raid, prefill=None):
-        super().__init__(title=f"Места: {raid['boss']}"[:45])
+        super().__init__(title=f"Сбор: {raid['boss']}"[:45])
         self.message = message
         self.raid = raid
         prefill = prefill or {}
+        self.orig_when = datetime.fromtimestamp(raid["ts"], get_tz()).strftime("%d.%m.%Y %H:%M")
         default_comp = "\n".join(slots_to_text(p["slots"], message.guild) for p in raid["parties"])
+        self.when = discord.ui.TextInput(
+            label="Время (20:00 или 07.12 20:00)",
+            default=prefill.get("when") or self.orig_when, max_length=20)
         self.comp = discord.ui.TextInput(
             label="Роли по пачкам (строка = пачка)",
             style=discord.TextStyle.paragraph,
@@ -621,15 +625,28 @@ class EditModal(discord.ui.Modal):
         self.subs = discord.ui.TextInput(
             label=f"Мест в замену (0–{MAX_SUBS})",
             default=prefill.get("subs") or str(raid["subs"]["cap"]), max_length=2)
-        self.add_item(self.comp)
-        self.add_item(self.subs)
+        self.comment = discord.ui.TextInput(
+            label="Комментарий (необязательно)", required=False,
+            default=prefill.get("comment") if "comment" in prefill else (raid.get("comment") or None),
+            max_length=200)
+        for item in (self.when, self.comp, self.subs, self.comment):
+            self.add_item(item)
 
     async def fail(self, interaction: discord.Interaction, text: str):
-        prefill = {"comp": self.comp.value, "subs": self.subs.value}
+        prefill = {"when": self.when.value, "comp": self.comp.value,
+                   "subs": self.subs.value, "comment": self.comment.value}
         await interaction.response.send_message(
             text, view=RetryView(lambda: EditModal(self.message, self.raid, prefill)), ephemeral=True)
 
     async def on_submit(self, interaction: discord.Interaction):
+        when_text = self.when.value.strip()
+        new_ts = None
+        if when_text != self.orig_when:       # время не трогали: оставляем как есть
+            dt = parse_time(when_text)
+            if not dt:
+                return await self.fail(
+                    interaction, "Не понял время. Примеры: `20:00`, `20 00`, `07.12 20:00`.")
+            new_ts = int(dt.timestamp())
         try:
             subs_cap = int(self.subs.value.strip() or 0)
         except ValueError:
@@ -647,6 +664,7 @@ class EditModal(discord.ui.Modal):
         if err:
             return await self.fail(interaction, err)
 
+        notify = None
         async with lock:
             raid = data["raids"].get(str(self.message.id))
             if not raid or raid["closed"]:
@@ -656,12 +674,31 @@ class EditModal(discord.ui.Modal):
                 return await self.fail(interaction, err)
             raid["parties"], raid["subs"] = parties, subs
             raid["size"] = n_parties * PARTY_SIZE
+            raid["comment"] = self.comment.value.strip()
+            if new_ts is not None and new_ts != raid["ts"]:
+                raid["ts"] = new_ts
+                raid["reminded"] = []         # напоминания по новому времени
+                main, subs_ids = participants(raid)
+                notify = (new_ts, main + subs_ids)
             save()
             await self.message.edit(embed=build_embed(raid))
             boss = raid["boss"]
-        log(f"✏️ {interaction.user.mention} изменил(а) места в сборе **{boss}** "
-            f"({n_parties} пач., замена {subs_cap})")
-        await interaction.response.send_message("Места обновлены ✅", ephemeral=True)
+        log(f"✏️ {interaction.user.mention} изменил(а) сбор **{boss}** "
+            f"({n_parties} пач., замена {subs_cap}" + (f", время <t:{notify[0]}:f>" if notify else "") + ")")
+        await interaction.response.send_message("Сбор обновлён ✅", ephemeral=True)
+        if notify:                            # предупреждаем записавшихся о новом времени
+            ts, ids = notify
+            head = f"🕒 Время сбора **{boss}** изменено: <t:{ts}:F> (<t:{ts}:R>)."
+            try:
+                chunks = chunk_mentions(ids) if ids else [""]
+                await self.message.reply(
+                    f"{head}\n{chunks[0]}".strip(), mention_author=False,
+                    allowed_mentions=discord.AllowedMentions(users=True))
+                for extra in chunks[1:]:
+                    await self.message.channel.send(
+                        extra, allowed_mentions=discord.AllowedMentions(users=True))
+            except discord.HTTPException:
+                pass
 
 
 class ManageView(discord.ui.View):
@@ -856,14 +893,14 @@ class RaidView(discord.ui.View):
         if was_in:
             log(f"🚪 {interaction.user.mention} вышел(ла) из сбора **{boss}**")
 
-    @discord.ui.button(label="Изменить места", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="raid:edit")
+    @discord.ui.button(label="Изменить сбор", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="raid:edit")
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
         raid = data["raids"].get(str(interaction.message.id))
         if not raid or raid["closed"]:
             return await interaction.response.send_message("Сбор закрыт.", ephemeral=True)
         if interaction.user.id != raid["author"] and not is_registrar(interaction.user):
             return await interaction.response.send_message(
-                "Менять места может только организатор или регистратор.", ephemeral=True)
+                "Менять сбор может только организатор или регистратор.", ephemeral=True)
         await interaction.response.send_modal(EditModal(interaction.message, raid))
 
     @discord.ui.button(label="Состав", style=discord.ButtonStyle.secondary, emoji="👥", custom_id="raid:manage")
