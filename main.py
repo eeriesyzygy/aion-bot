@@ -3257,6 +3257,105 @@ async def ac_run(interaction: discord.Interaction):
 bot.tree.add_command(autoclean)
 
 
+# ---------------- Архив сборов ----------------
+ARCHIVE_PAGE = 10
+
+
+def archive_list(boss_filter=None, user_id=None):
+    """Записи архива, новые сверху, с учётом фильтров."""
+    items = sorted(data["archive"], key=lambda a: a["ts"], reverse=True)
+    if boss_filter:
+        f = boss_filter.lower()
+        items = [a for a in items if f in a["boss"].lower()]
+    if user_id:
+        items = [a for a in items if user_id in a["players"] or user_id in a["subs"]
+                 or a["author"] == user_id]
+    return items
+
+
+def archive_line(a):
+    line = f"**{a['boss']}** · <t:{a['ts']}:f> · <@{a['author']}> · {len(a['players'])}/{a['size']}"
+    if a["subs"]:
+        line += f" + замена {len(a['subs'])}"
+    return line
+
+
+class ArchiveView(discord.ui.View):
+    def __init__(self, boss_filter=None, user_id=None, page=0):
+        super().__init__(timeout=300)
+        self.boss_filter, self.user_id = boss_filter, user_id
+        self.items = archive_list(boss_filter, user_id)
+        self.pages = max(1, -(-len(self.items) // ARCHIVE_PAGE))
+        self.page = min(page, self.pages - 1)
+        chunk = self.items[self.page * ARCHIVE_PAGE:(self.page + 1) * ARCHIVE_PAGE]
+        self.chunk = chunk
+
+        prev = discord.ui.Button(label="Назад", emoji="◀️", disabled=self.page == 0, row=1)
+        prev.callback = self.on_prev
+        nxt = discord.ui.Button(label="Вперёд", emoji="▶️", disabled=self.page >= self.pages - 1, row=1)
+        nxt.callback = self.on_next
+        self.add_item(prev)
+        self.add_item(nxt)
+        if chunk:
+            opts = []
+            for i, a in enumerate(chunk):
+                when = datetime.fromtimestamp(a["ts"], get_tz()).strftime("%d.%m %H:%M")
+                opts.append(discord.SelectOption(
+                    label=f"{a['boss']} · {when}"[:100], value=str(i),
+                    description=f"{len(a['players'])}/{a['size']} игроков"))
+            sel = discord.ui.Select(placeholder="Показать состав…", options=opts, row=0)
+            sel.callback = self.on_pick
+            self.add_item(sel)
+
+    @property
+    def embed(self):
+        title = "🗄 Архив сборов"
+        notes = []
+        if self.boss_filter:
+            notes.append(f"босс: «{self.boss_filter}»")
+        if self.user_id:
+            notes.append(f"игрок: <@{self.user_id}>")
+        desc = "\n".join(archive_line(a) for a in self.chunk) or "Записей нет."
+        embed = discord.Embed(title=title, description=desc, color=discord.Color.blurple())
+        if notes:
+            embed.add_field(name="Фильтр", value=", ".join(notes), inline=False)
+        embed.set_footer(text=f"Страница {self.page + 1}/{self.pages} • всего записей: {len(self.items)}")
+        return embed
+
+    async def on_prev(self, interaction: discord.Interaction):
+        view = ArchiveView(self.boss_filter, self.user_id, self.page - 1)
+        await interaction.response.edit_message(embed=view.embed, view=view)
+
+    async def on_next(self, interaction: discord.Interaction):
+        view = ArchiveView(self.boss_filter, self.user_id, self.page + 1)
+        await interaction.response.edit_message(embed=view.embed, view=view)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        a = self.chunk[int(interaction.data["values"][0])]
+        players = "\n".join(f"<@{u}>" for u in a["players"]) or "—"
+        embed = discord.Embed(
+            title=f"⚔️ {a['boss']}",
+            description=f"🕒 <t:{a['ts']}:F>\n👤 Организатор: <@{a['author']}>\n"
+                        f"👥 Записано {len(a['players'])}/{a['size']}",
+            color=discord.Color.dark_grey())
+        embed.add_field(name="Состав", value=players[:1000], inline=False)
+        if a["subs"]:
+            embed.add_field(name="🔄 Замена", value="\n".join(f"<@{u}>" for u in a["subs"])[:1000], inline=False)
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="archive", description="Архив завершённых сборов")
+@app_commands.guild_only()
+@app_commands.rename(boss="босс", user="игрок")
+@app_commands.describe(boss="Показать только сборы, в названии которых есть этот текст",
+                       user="Показать только сборы, где участвовал этот игрок")
+async def archive_cmd(interaction: discord.Interaction, boss: str = None, user: discord.Member = None):
+    if not is_registrar(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    view = ArchiveView(boss.strip() if boss else None, user.id if user else None)
+    await interaction.response.send_message(embed=view.embed, view=view, ephemeral=True)
+
+
 @bot.event
 async def on_ready():
     print(f"Бот запущен как {bot.user}")
