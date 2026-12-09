@@ -1179,6 +1179,21 @@ def chunk_mentions(ids, limit=1500):
     return chunks
 
 
+class DismissView(discord.ui.View):
+    """Кнопка «Убрать» под личным напоминанием: бот удаляет своё сообщение."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Убрать", style=discord.ButtonStyle.secondary, emoji="🗑", custom_id="remind:dismiss")
+    async def dismiss(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await interaction.response.defer()
+            await interaction.message.delete()
+        except discord.HTTPException:
+            pass
+
+
 async def send_reminder(raid_id, raid, offset):
     main, subs = participants(raid)
     if not main and not subs:
@@ -1196,9 +1211,29 @@ async def send_reminder(raid_id, raid, offset):
         parts.extend(main_chunks[1:])
     else:
         parts.append(head)
-    parts.extend(f"Замена: {c}" for c in chunk_mentions(subs))
 
     allowed = discord.AllowedMentions(users=True, roles=False, everyone=False)
+
+    # Замена получает напоминание в личные сообщения (видят только они и могут убрать кнопкой).
+    # Если у человека закрыты личные сообщения, тегаем его в канале, чтобы не пропустил.
+    if subs:
+        link = f"https://discord.com/channels/{channel.guild.id}/{channel.id}/{raid_id}"
+        if offset == 0:
+            dm_text = f"🔔 Сбор на **{raid['boss']}** начинается сейчас! Ты в замене, будь на связи.\n{link}"
+        else:
+            dm_text = (f"⏰ Через {offset} мин. сбор на **{raid['boss']}** "
+                       f"(<t:{raid['ts']}:t>, <t:{raid['ts']}:R>). Ты в замене, будь на связи.\n{link}")
+        failed = []
+        for uid in subs:
+            try:
+                user = bot.get_user(uid) or await bot.fetch_user(uid)
+                await user.send(dm_text, view=DismissView())
+            except discord.HTTPException:
+                failed.append(uid)
+            await asyncio.sleep(0.3)
+        for c in chunk_mentions(failed):
+            parts.append(f"Замена (личные сообщения закрыты): {c}")
+
     first = True
     for text in parts:
         if first:
@@ -1380,6 +1415,7 @@ class Bot(commands.Bot):
             self.add_view(panel_view)
         self.add_view(RaidView())
         self.add_view(ClosedView())
+        self.add_view(DismissView())
         try:
             synced = await self.tree.sync()
             print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
