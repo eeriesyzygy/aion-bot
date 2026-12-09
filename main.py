@@ -890,8 +890,77 @@ class RaidView(discord.ui.View):
             raid["closed"] = True
             save()
             boss = raid["boss"]
-            await interaction.response.edit_message(embed=build_embed(raid), view=None)
+            await interaction.response.edit_message(embed=build_embed(raid), view=ClosedView())
         log(f"🔒 {interaction.user.mention} закрыл(а) сбор **{boss}**")
+
+
+class ClosedView(discord.ui.View):
+    """Кнопки под закрытым сбором: убрать в архив или удалить совсем."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @staticmethod
+    def _allowed(interaction, raid):
+        return interaction.user.id == raid["author"] or is_registrar(interaction.user)
+
+    @discord.ui.button(label="В архив", style=discord.ButtonStyle.primary, emoji="🗄", custom_id="raid:archive")
+    async def to_archive(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with lock:
+            raid = data["raids"].get(str(interaction.message.id))
+            if not raid:
+                return await interaction.response.send_message(
+                    "Этот сбор уже убран из списка бота.", ephemeral=True)
+            if not self._allowed(interaction, raid):
+                return await interaction.response.send_message(
+                    "Убрать в архив может только организатор или регистратор.", ephemeral=True)
+            data["archive"].append(archive_entry(raid))
+            del data["raids"][str(interaction.message.id)]
+            save()
+            boss = raid["boss"]
+        await interaction.response.send_message(
+            f"🗄 Сбор **{boss}** перенесён в архив, сообщение убрано из канала.", ephemeral=True)
+        try:
+            await interaction.message.delete()
+        except discord.HTTPException:
+            pass
+        log(f"🗄 {interaction.user.mention} перенёс(ла) сбор **{boss}** в архив")
+
+    @discord.ui.button(label="Удалить", style=discord.ButtonStyle.danger, emoji="🗑", custom_id="raid:delete")
+    async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
+        raid = data["raids"].get(str(interaction.message.id))
+        if not raid:
+            return await interaction.response.send_message(
+                "Этот сбор уже убран из списка бота.", ephemeral=True)
+        if not self._allowed(interaction, raid):
+            return await interaction.response.send_message(
+                "Удалить может только организатор или регистратор.", ephemeral=True)
+        await interaction.response.send_message(
+            f"Удалить сбор **{raid['boss']}** насовсем? Запись в архив не попадёт.",
+            view=DeleteRaidConfirm(interaction.message), ephemeral=True)
+
+
+class DeleteRaidConfirm(discord.ui.View):
+    def __init__(self, message):
+        super().__init__(timeout=60)
+        self.message = message
+
+    @discord.ui.button(label="Да, удалить", style=discord.ButtonStyle.danger, emoji="🗑")
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with lock:
+            raid = data["raids"].pop(str(self.message.id), None)
+            save()
+        await interaction.response.edit_message(content="🗑 Сбор удалён.", view=None)
+        try:
+            await self.message.delete()
+        except discord.HTTPException:
+            pass
+        if raid:
+            log(f"🗑 {interaction.user.mention} удалил(а) сбор **{raid['boss']}**")
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", view=None)
 
 
 # ---------------- Создание сбора ----------------
@@ -1159,6 +1228,7 @@ async def run_cleanup():
     now = time.time()
     keep = cfg("keep_days") * 86400
     to_edit = []
+    stale = []
     archived = 0
     changed = False
     async with lock:
@@ -1169,6 +1239,7 @@ async def run_cleanup():
                 to_edit.append((raid_id, raid.get("channel"), build_embed(raid), raid["boss"]))
             if raid["closed"] and raid["ts"] + keep < now:
                 data["archive"].append(archive_entry(raid))
+                stale.append((raid_id, raid.get("channel")))
                 del data["raids"][raid_id]
                 archived += 1
                 changed = True
@@ -1182,18 +1253,44 @@ async def run_cleanup():
         if channel_id:
             try:
                 channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
-                await channel.get_partial_message(int(raid_id)).edit(embed=embed, view=None)
+                await channel.get_partial_message(int(raid_id)).edit(embed=embed, view=ClosedView())
             except discord.HTTPException:
                 pass
         log(f"🔒 Сбор **{boss}** закрыт автоматически")
+    for raid_id, channel_id in stale:   # в архив ушёл автоматически: кнопки больше не нужны
+        if channel_id:
+            try:
+                channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+                await channel.get_partial_message(int(raid_id)).edit(view=None)
+            except discord.HTTPException:
+                pass
     if archived:
         log(f"🧹 В архив перенесено сборов: {archived}")
     return len(to_edit), archived
 
 
+_closed_attached = False
+
+
+async def attach_closed_views():
+    """Один раз при запуске: добавляет кнопки к сборам, закрытым до появления кнопок."""
+    for raid_id, raid in list(data["raids"].items()):
+        if raid["closed"] and raid.get("channel"):
+            try:
+                channel = bot.get_channel(raid["channel"]) or await bot.fetch_channel(raid["channel"])
+                await channel.get_partial_message(int(raid_id)).edit(view=ClosedView())
+            except discord.HTTPException:
+                pass
+            await asyncio.sleep(0.5)
+
+
 @tasks.loop(hours=1)
 async def cleanup_loop():
+    global _closed_attached
     try:
+        if not _closed_attached:
+            _closed_attached = True
+            await attach_closed_views()
         await run_cleanup()
     except Exception as e:
         print("Ошибка автоуборки:", e)
@@ -1245,6 +1342,7 @@ class Bot(commands.Bot):
         if panel_view.children:
             self.add_view(panel_view)
         self.add_view(RaidView())
+        self.add_view(ClosedView())
         try:
             synced = await self.tree.sync()
             print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
