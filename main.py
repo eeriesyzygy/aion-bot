@@ -2086,9 +2086,14 @@ async def nick_cmd(interaction: discord.Interaction, nick: str, name: str = ""):
     await interaction.response.send_message(f"✅ Теперь твой ник: **{new}**", ephemeral=True)
 
 
+_nick_busy = False   # идёт массовое изменение или возврат ников
+
+
 async def autonormalize(member):
     """Если включён авто-режим, приводит ник участника к формату «Ник | Имя»."""
     if not cfg("nick_auto") or member.bot:
+        return
+    if data.get("nick_snapshot") or _nick_busy:   # идёт массовая смена ников: не мешаем
         return
     if not can_manage(member.guild, member):
         return
@@ -4088,6 +4093,231 @@ async def giveaway_cmd(interaction: discord.Interaction):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     view = GwMenuView(interaction.user.id)
     await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
+
+
+# ---------------- Массовая смена ников с возвратом ----------------
+def mass_nick(current, text, mode):
+    """Новый ник для участника: заменить целиком или дописать в конец."""
+    if mode == "append":
+        base = current or ""
+        room = MAX_NICK - len(text) - 1
+        if room <= 0:
+            return text[:MAX_NICK]
+        return (base[:room].rstrip() + " " + text).strip()
+    return text[:MAX_NICK]
+
+
+def mass_targets(guild, text, mode):
+    """Список (участник, новый ник) для тех, кого бот может изменить."""
+    result = []
+    for m in guild.members:
+        if m.bot or not can_manage(guild, m):
+            continue
+        new = mass_nick(m.nick, text, mode)
+        if new != m.nick:
+            result.append((m, new))
+    return result
+
+
+class MassNickConfirm(OwnerView):
+    def __init__(self, owner, guild, text, mode, targets):
+        super().__init__(owner, timeout=180)
+        self.guild, self.text, self.mode, self.targets = guild, text, mode, targets
+
+    @discord.ui.button(label="Применить", style=discord.ButtonStyle.danger, emoji="✅")
+    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
+        global _nick_busy
+        if _nick_busy:
+            return await interaction.response.send_message("Другая смена ников ещё идёт.", ephemeral=True)
+        _nick_busy = True
+        try:
+            total = len(self.targets)
+            await interaction.response.edit_message(
+                content=f"⏳ Меняю ники: 0/{total}…", embed=None, view=None)
+            # 1) сохраняем исходные ники ДО изменения. Уже сохранённые не перезаписываем:
+            #    так «вернуть» всегда ведёт к настоящим исходным никам, даже после нескольких смен.
+            async with lock:
+                snap = data.get("nick_snapshot") or {"ts": int(time.time()), "guild": self.guild.id, "nicks": {}}
+                for m, _ in self.targets:
+                    snap["nicks"].setdefault(str(m.id), m.nick)
+                snap["text"] = self.text
+                data["nick_snapshot"] = snap
+                save()
+            # 2) меняем
+            done, failed_ids = 0, []
+            for i, (m, new) in enumerate(self.targets, 1):
+                member = self.guild.get_member(m.id)
+                if member is None:
+                    failed_ids.append(str(m.id))
+                else:
+                    try:
+                        await member.edit(nick=new, reason=f"Массовая смена ников ({interaction.user})")
+                        done += 1
+                    except discord.HTTPException:
+                        failed_ids.append(str(m.id))
+                if i % 10 == 0:
+                    try:
+                        await interaction.edit_original_response(content=f"⏳ Меняю ники: {i}/{total}…")
+                    except discord.HTTPException:
+                        pass
+                await asyncio.sleep(0.6)
+            # тех, кому не удалось, из снимка убираем: возвращать им нечего
+            async with lock:
+                snap = data.get("nick_snapshot")
+                if snap:
+                    for uid in failed_ids:
+                        snap["nicks"].pop(uid, None)
+                    save()
+            text = f"✅ Готово: изменено {done}"
+            if failed_ids:
+                text += f", не удалось {len(failed_ids)}"
+            text += "\nЧтобы вернуть прежние ники, используй `/nickmass restore`."
+            try:
+                await interaction.edit_original_response(content=text)
+            except discord.HTTPException:
+                pass
+            log(f"🏷 {interaction.user.mention} массово сменил(а) ники на «{short(self.text)}»: {done} шт.")
+        finally:
+            _nick_busy = False
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", embed=None, view=None)
+
+
+class MassNickRestoreConfirm(OwnerView):
+    def __init__(self, owner, guild):
+        super().__init__(owner, timeout=180)
+        self.guild = guild
+
+    @discord.ui.button(label="Вернуть ники", style=discord.ButtonStyle.danger, emoji="↩️")
+    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
+        global _nick_busy
+        if _nick_busy:
+            return await interaction.response.send_message("Другая смена ников ещё идёт.", ephemeral=True)
+        snap = data.get("nick_snapshot")
+        if not snap:
+            return await interaction.response.edit_message(content="Сохранённых ников нет.", embed=None, view=None)
+        _nick_busy = True
+        try:
+            items = list(snap["nicks"].items())
+            total = len(items)
+            await interaction.response.edit_message(
+                content=f"⏳ Возвращаю ники: 0/{total}…", embed=None, view=None)
+            done = skipped = 0
+            failed = {}
+            for i, (uid, old) in enumerate(items, 1):
+                member = self.guild.get_member(int(uid))
+                if member is None:           # человек ушёл с сервера
+                    skipped += 1
+                elif member.nick == old:     # уже в исходном виде
+                    done += 1
+                else:
+                    try:
+                        await member.edit(nick=old, reason=f"Возврат ников ({interaction.user})")
+                        done += 1
+                    except discord.HTTPException:
+                        failed[uid] = old
+                if i % 10 == 0:
+                    try:
+                        await interaction.edit_original_response(content=f"⏳ Возвращаю ники: {i}/{total}…")
+                    except discord.HTTPException:
+                        pass
+                await asyncio.sleep(0.6)
+            async with lock:
+                if failed:                    # оставляем только то, что не удалось, чтобы повторить
+                    snap["nicks"] = failed
+                else:
+                    data["nick_snapshot"] = None
+                save()
+            text = f"✅ Возвращено ников: {done}"
+            if skipped:
+                text += f", пропущено (вышли с сервера): {skipped}"
+            if failed:
+                text += f"\n⚠️ Не удалось: {len(failed)}. Они остались в памяти, запусти `/nickmass restore` ещё раз."
+            try:
+                await interaction.edit_original_response(content=text)
+            except discord.HTTPException:
+                pass
+            log(f"↩️ {interaction.user.mention} вернул(а) прежние ники: {done} шт.")
+        finally:
+            _nick_busy = False
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", embed=None, view=None)
+
+
+nickmass = app_commands.Group(
+    name="nickmass", description="Массовая смена ников с возможностью вернуть старые",
+    guild_only=True, default_permissions=discord.Permissions(administrator=True))
+
+
+@nickmass.command(name="set", description="Поменять ники всем разом (прежние сохранятся)")
+@app_commands.rename(text="текст", mode="режим")
+@app_commands.describe(text=f"Новый ник (до {MAX_NICK} символов)", mode="Как менять")
+@app_commands.choices(mode=[
+    app_commands.Choice(name="Заменить ник целиком", value="replace"),
+    app_commands.Choice(name="Дописать в конец ника", value="append"),
+])
+async def nm_set(interaction: discord.Interaction, text: app_commands.Range[str, 1, MAX_NICK],
+                 mode: app_commands.Choice[str] = None):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    mode_v = mode.value if mode else "replace"
+    text = text.strip()
+    targets = mass_targets(interaction.guild, text, mode_v)
+    if not targets:
+        return await interaction.response.send_message("Некого менять: ники уже такие или нет прав.", ephemeral=True)
+    me = interaction.guild.me
+    warn = ""
+    if not me.guild_permissions.manage_nicknames:
+        warn = "\n⚠️ У бота нет права «Управлять никнеймами», смена не получится."
+    snap = data.get("nick_snapshot")
+    old_note = ("\nℹ️ Исходные ники уже сохранены раньше, `/nickmass restore` вернёт именно их."
+                if snap else "")
+    sample = ", ".join(f"`{short(m.nick or m.name, 18)}` → `{short(n, 22)}`" for m, n in targets[:3])
+    minutes = max(1, round(len(targets) * 0.7 / 60))
+    embed = discord.Embed(
+        title="Поменять ники всем?", color=discord.Color.orange(),
+        description=(f"Будет изменено **{len(targets)}** ников ({'дописать в конец' if mode_v == 'append' else 'заменить целиком'}).\n"
+                     f"Это займёт примерно {minutes} мин.\nПримеры: {sample}\n\n"
+                     f"Прежние ники сохраняются, вернуть: `/nickmass restore`.{old_note}{warn}"))
+    embed.add_field(name="Не затронуты", value="владелец сервера, боты и все, чья роль выше роли бота", inline=False)
+    await interaction.response.send_message(
+        embed=embed, view=MassNickConfirm(interaction.user.id, interaction.guild, text, mode_v, targets),
+        ephemeral=True)
+
+
+@nickmass.command(name="restore", description="Вернуть всем ники, которые были до массовой смены")
+async def nm_restore(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    snap = data.get("nick_snapshot")
+    if not snap:
+        return await interaction.response.send_message("Сохранённых ников нет, возвращать нечего.", ephemeral=True)
+    embed = discord.Embed(
+        title="Вернуть прежние ники?", color=discord.Color.orange(),
+        description=(f"Сохранено ников: **{len(snap['nicks'])}** (с <t:{snap['ts']}:f>).\n"
+                     f"Бот поставит каждому ник, который был до смены. Если у человека не было ника, "
+                     f"ник просто сбросится.\nЕсли кто-то успел сменить ник сам, он тоже вернётся к прежнему."))
+    await interaction.response.send_message(
+        embed=embed, view=MassNickRestoreConfirm(interaction.user.id, interaction.guild), ephemeral=True)
+
+
+@nickmass.command(name="status", description="Сохранены ли прежние ники")
+async def nm_status(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    snap = data.get("nick_snapshot")
+    if not snap:
+        return await interaction.response.send_message("Сейчас ничего не сохранено: массовой смены нет.", ephemeral=True)
+    await interaction.response.send_message(
+        f"💾 Сохранено ников: **{len(snap['nicks'])}** (с <t:{snap['ts']}:f>), "
+        f"последний текст: «{short(snap.get('text', ''), 40)}».\nВернуть: `/nickmass restore`.", ephemeral=True)
+
+
+bot.tree.add_command(nickmass)
 
 
 @bot.event
