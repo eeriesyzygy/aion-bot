@@ -65,6 +65,10 @@ DEFAULT_SETTINGS = {
     "media_channel": None,      # id канала для роликов и стримов
     "media_role": None,         # id роли, которую тегают при новом ролике (её берут по кнопке)
     "media_cooldown": 10,       # минут между публикациями одного человека
+    "media_creator_role": None, # id роли «Медиа»: кто может выкладывать ролики и писать в канале
+    "media_lock": True,         # писать в медиа-канале может только роль «Медиа»
+    "media_approval": True,     # заявки «Стать медиа» проверяет модератор (иначе роль выдаётся сразу)
+    "media_review": None,       # id канала для заявок; пусто = канал журнала
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -1428,6 +1432,7 @@ class Bot(commands.Bot):
         self.add_view(GwReviewView())
         self.add_view(MediaPanelView())
         self.add_view(MediaPostView())
+        self.add_view(MediaAppView())
         try:
             synced = await self.tree.sync()
             print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
@@ -4615,6 +4620,17 @@ class MediaPanelView(discord.ui.View):
     async def unsub(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._toggle(interaction, False)
 
+    @discord.ui.button(label="Стать медиа", style=discord.ButtonStyle.primary, emoji="🎥",
+                       custom_id="media:apply")
+    async def apply(self, interaction: discord.Interaction, button: discord.ui.Button):
+        role = get_creator_role(interaction.guild)
+        if role is None:
+            return await interaction.response.send_message(
+                "Роль «Медиа» не настроена, сообщи администрации.", ephemeral=True)
+        if role in interaction.user.roles:
+            return await interaction.response.send_message("Ты уже медиа ✅", ephemeral=True)
+        await interaction.response.send_modal(MediaApplyModal())
+
 
 class MediaPostView(discord.ui.View):
     """Под публикацией: автор и админы могут её удалить."""
@@ -4638,6 +4654,163 @@ class MediaPostView(discord.ui.View):
             pass
 
 
+def get_creator_role(guild):
+    rid = cfg("media_creator_role")
+    return guild.get_role(int(rid)) if rid else None
+
+
+async def media_apply_lock(guild):
+    """Закрывает медиа-канал для записи всем, кроме роли «Медиа» (и бота). Возвращает текст-предупреждение или ''."""
+    cid = cfg("media_channel")
+    channel = guild.get_channel(int(cid)) if cid else None
+    creator = get_creator_role(guild)
+    if channel is None or creator is None:
+        return ""
+    try:
+        if cfg("media_lock"):
+            # сначала разрешаем боту (иначе запрет для @everyone отрежет и его), потом роли «Медиа», потом закрываем всем
+            await channel.set_permissions(
+                guild.me, send_messages=True, embed_links=True, attach_files=True,
+                reason="Медиа-канал: бот должен писать")
+            await channel.set_permissions(
+                creator, send_messages=True, embed_links=True, attach_files=True,
+                send_messages_in_threads=True, reason="Медиа-канал: роль Медиа может писать")
+            await channel.set_permissions(
+                guild.default_role, send_messages=False, send_messages_in_threads=False,
+                create_public_threads=False, create_private_threads=False,
+                reason="Медиа-канал: только роль Медиа")
+        else:
+            await channel.set_permissions(
+                guild.default_role, send_messages=None, send_messages_in_threads=None,
+                create_public_threads=None, create_private_threads=None, reason="Медиа-канал: ограничение снято")
+    except discord.Forbidden:
+        return "\n⚠️ Не удалось изменить права канала: выдай боту «Управлять каналами» (или «Управлять правами»)."
+    return ""
+
+
+async def media_grant(guild, member):
+    role = get_creator_role(guild)
+    if role is None:
+        return False
+    try:
+        await member.add_roles(role, reason="Стал(а) медиа")
+        return True
+    except discord.HTTPException:
+        return False
+
+
+class MediaApplyModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Стать медиа")
+        self.link = discord.ui.TextInput(
+            label="Ссылка на твой канал или профиль", placeholder="https://youtube.com/@...", max_length=200)
+        self.note = discord.ui.TextInput(
+            label="Чем занимаешься (необязательно)", style=discord.TextStyle.paragraph,
+            required=False, max_length=400, placeholder="Гайды, стримы, нарезки…")
+        self.add_item(self.link)
+        self.add_item(self.note)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild, user = interaction.guild, interaction.user
+        role = get_creator_role(guild)
+        if role is None:
+            return await interaction.response.send_message("Роль «Медиа» не настроена, сообщи администрации.", ephemeral=True)
+        if role in user.roles:
+            return await interaction.response.send_message("Ты уже медиа ✅", ephemeral=True)
+        link = self.link.value.strip()
+        if not re.fullmatch(r"https?://\S+", link):
+            return await interaction.response.send_message(
+                "Нужна ссылка, начинающаяся с `http://` или `https://`.", ephemeral=True)
+        if not cfg("media_approval"):
+            ok = await media_grant(guild, user)
+            if ok:
+                log(f"🎥 {user.mention} стал(а) медиа ({link})")
+            return await interaction.response.send_message(
+                f"🎥 Готово, теперь у тебя роль {role.mention}. Выкладывай через `/media post`." if ok
+                else "У бота нет права выдать роль. Сообщи администрации.", ephemeral=True)
+        apps = data.setdefault("media_apps", {})
+        if any(a["u"] == user.id for a in apps.values()):
+            return await interaction.response.send_message("Твоя заявка уже на проверке ⏳", ephemeral=True)
+        rid = cfg("media_review") or cfg("log_channel")
+        review = guild.get_channel(int(rid)) if rid else None
+        if review is None:
+            return await interaction.response.send_message(
+                "Канал для заявок не настроен, сообщи администрации.", ephemeral=True)
+        embed = discord.Embed(title="🎥 Заявка: стать медиа", color=discord.Color.orange(),
+                              description=f"{user.mention}\n{link}")
+        if self.note.value.strip():
+            embed.add_field(name="О себе", value=self.note.value.strip(), inline=False)
+        embed.add_field(name="Платформа", value=media_platform(link), inline=True)
+        try:
+            msg = await review.send(embed=embed, view=MediaAppView(),
+                                    allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            return await interaction.response.send_message(
+                "Не удалось отправить заявку, сообщи администрации.", ephemeral=True)
+        async with lock:
+            apps[str(msg.id)] = {"u": user.id}
+            save()
+        await interaction.response.send_message(
+            "📨 Заявка отправлена на проверку. Ответ придёт в личные сообщения.", ephemeral=True)
+
+
+async def media_decide(interaction, ok, reason=""):
+    msg = interaction.message
+    async with lock:
+        app = data.setdefault("media_apps", {}).pop(str(msg.id), None)
+        save()
+    if not app:
+        await interaction.response.edit_message(view=None)
+        return await interaction.followup.send("Заявка уже не актуальна.", ephemeral=True)
+    member = interaction.guild.get_member(app["u"])
+    granted = bool(ok and member and await media_grant(interaction.guild, member))
+    embed = msg.embeds[0] if msg.embeds else discord.Embed()
+    embed.color = discord.Color.green() if ok else discord.Color.red()
+    verdict = ("✅ Принято" if ok else "❌ Отклонено") + f" — {interaction.user.mention}"
+    if ok and not granted:
+        verdict += "\n⚠️ Роль выдать не удалось (человек ушёл или у бота нет права)."
+    if reason:
+        verdict += f"\nПричина: {reason}"
+    embed.add_field(name="Результат", value=verdict, inline=False)
+    await interaction.response.edit_message(embed=embed, view=None)
+    try:
+        user = bot.get_user(app["u"]) or await bot.fetch_user(app["u"])
+        if ok:
+            await user.send("🎥 Твоя заявка принята: ты теперь медиа! Выкладывай ролики командой `/media post`.")
+        else:
+            await user.send("❌ Заявка на роль медиа отклонена." + (f"\nПричина: {reason}" if reason else ""))
+    except discord.HTTPException:
+        pass
+    log(f"🎥 {interaction.user.mention} {'принял(а)' if ok else 'отклонил(а)'} заявку <@{app['u']}> на роль медиа")
+
+
+class MediaRejectModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Отклонить заявку")
+        self.reason = discord.ui.TextInput(label="Причина (необязательно)", required=False, max_length=200)
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await media_decide(interaction, False, self.reason.value.strip())
+
+
+class MediaAppView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Принять", style=discord.ButtonStyle.success, emoji="✅", custom_id="media:app_ok")
+    async def ok(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_registrar(interaction.user):
+            return await interaction.response.send_message("Проверять заявки могут регистраторы и админы.", ephemeral=True)
+        await media_decide(interaction, True)
+
+    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger, emoji="❌", custom_id="media:app_no")
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_registrar(interaction.user):
+            return await interaction.response.send_message("Проверять заявки могут регистраторы и админы.", ephemeral=True)
+        await interaction.response.send_modal(MediaRejectModal())
+
+
 media = app_commands.Group(name="media", description="Ролики и стримы с уведомлениями", guild_only=True)
 
 
@@ -4656,6 +4829,11 @@ async def media_post(interaction: discord.Interaction, link: str, comment: app_c
     if interaction.channel_id != channel.id:
         return await interaction.response.send_message(
             f"Выкладывай ролики в {channel.mention}: команду нужно вызвать там.", ephemeral=True)
+    creator = get_creator_role(interaction.guild)
+    if creator and creator not in interaction.user.roles and not is_admin(interaction.user):
+        return await interaction.response.send_message(
+            "Выкладывать могут только участники с ролью «Медиа». Нажми «🎥 Стать медиа» в панели.",
+            ephemeral=True)
     link = link.strip()
     if not re.fullmatch(r"https?://\S+", link):
         return await interaction.response.send_message(
@@ -4688,45 +4866,74 @@ async def media_post(interaction: discord.Interaction, link: str, comment: app_c
     log(f"🎬 {interaction.user.mention} выложил(а) ролик: {link}")
 
 
-@media.command(name="setup", description="Настроить медиа-канал и роль уведомлений (админ)")
+@media.command(name="setup", description="Настроить медиа-канал, роли и ограничения (админ)")
 @app_commands.default_permissions(administrator=True)
-@app_commands.rename(channel="канал", role="роль", cooldown="пауза_мин")
-@app_commands.describe(channel="Канал для роликов", role="Роль для уведомлений (если не указать, бот создаст)",
-                       cooldown="Пауза между публикациями одного человека, минут (0-1440)")
+@app_commands.rename(channel="канал", role="роль_подписки", creator="роль_медиа", cooldown="пауза_мин",
+                     lock_flag="только_медиа_пишут", approval="проверка_заявок", review="канал_заявок")
+@app_commands.describe(channel="Канал для роликов",
+                       role="Роль, которую тегают при новом ролике (если не указать, бот создаст)",
+                       creator="Роль «Медиа»: кто может выкладывать и писать в канале (если не указать, бот создаст)",
+                       cooldown="Пауза между публикациями одного человека, минут (0-1440)",
+                       lock_flag="Писать в канале могут только участники с ролью «Медиа»",
+                       approval="Заявки «Стать медиа» проверяет модератор (иначе роль выдаётся сразу)",
+                       review="Куда присылать заявки (по умолчанию канал журнала)")
 async def media_setup(interaction: discord.Interaction, channel: discord.TextChannel = None,
-                      role: discord.Role = None, cooldown: app_commands.Range[int, 0, 1440] = None):
+                      role: discord.Role = None, creator: discord.Role = None,
+                      cooldown: app_commands.Range[int, 0, 1440] = None, lock_flag: bool = None,
+                      approval: bool = None, review: discord.TextChannel = None):
     if not is_admin(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
     note = ""
     async with lock:
+        s_ = data["settings"]
         if channel is not None:
-            data["settings"]["media_channel"] = str(channel.id)
+            s_["media_channel"] = str(channel.id)
         if cooldown is not None:
-            data["settings"]["media_cooldown"] = cooldown
+            s_["media_cooldown"] = cooldown
+        if lock_flag is not None:
+            s_["media_lock"] = lock_flag
+        if approval is not None:
+            s_["media_approval"] = approval
+        if review is not None:
+            s_["media_review"] = str(review.id)
         if role is not None:
-            data["settings"]["media_role"] = str(role.id)
-        elif not cfg("media_role"):
-            try:
-                new = await interaction.guild.create_role(
-                    name="🔔 Медиа", mentionable=False, reason="Роль уведомлений о роликах (бот)")
-                data["settings"]["media_role"] = str(new.id)
-                note = f"\nСоздана роль {new.mention}."
-            except discord.HTTPException:
-                note = "\n⚠️ Не удалось создать роль: выдай боту «Управлять ролями» или укажи готовую роль."
+            s_["media_role"] = str(role.id)
+        if creator is not None:
+            s_["media_creator_role"] = str(creator.id)
+        for key, given, name in (("media_role", role, "🔔 Медиа-уведомления"),
+                                 ("media_creator_role", creator, "🎥 Медиа")):
+            if given is None and not s_.get(key):
+                try:
+                    new = await guild.create_role(name=name, mentionable=False,
+                                                  reason="Медиа-канал (бот)")
+                    s_[key] = str(new.id)
+                    note += f"\nСоздана роль {new.mention}."
+                except discord.HTTPException:
+                    note += f"\n⚠️ Не удалось создать роль «{name}»: выдай боту «Управлять ролями» или укажи готовую."
         save()
-    cid, rid = cfg("media_channel"), cfg("media_role")
+    note += await media_apply_lock(guild)
+    cid, sub, cr = cfg("media_channel"), get_media_role(guild), get_creator_role(guild)
     warn = ""
-    r = interaction.guild.get_role(int(rid)) if rid else None
-    if r and r >= interaction.guild.me.top_role:
-        warn = "\n⚠️ Роль бота стоит ниже этой роли, выдавать её бот не сможет. Подними роль бота."
+    for r in (sub, cr):
+        if r and r >= guild.me.top_role:
+            warn = "\n⚠️ Роль бота стоит ниже одной из этих ролей, выдавать её бот не сможет. Подними роль бота."
+    rid = cfg("media_review") or cfg("log_channel")
+    if cfg("media_approval") and not rid:
+        warn += "\n⚠️ Не задан канал заявок (и нет канала журнала): заявки «Стать медиа» некуда отправлять."
     embed = discord.Embed(
         title="🎬 Медиа", color=discord.Color.blurple(),
         description=(f"Канал: {f'<#{cid}>' if cid else '⚠️ не задан'}\n"
-                     f"Роль уведомлений: {r.mention if r else '⚠️ не задана'}\n"
+                     f"Роль подписки (тегается): {sub.mention if sub else '⚠️ не задана'}\n"
+                     f"Роль «Медиа» (выкладывает): {cr.mention if cr else '⚠️ не задана'}\n"
+                     f"Писать в канале: **{'только роль «Медиа»' if cfg('media_lock') else 'все'}**\n"
+                     f"Заявки: **{'проверяет модератор' if cfg('media_approval') else 'роль выдаётся сразу'}**"
+                     f"{f' → <#{rid}>' if rid and cfg('media_approval') else ''}\n"
                      f"Пауза между публикациями: **{cfg('media_cooldown')} мин.**{note}{warn}\n\n"
-                     f"Дальше: `/media panel` отправляет сообщение с кнопкой подписки."))
-    await interaction.response.send_message(embed=embed, ephemeral=True,
-                                            allowed_mentions=discord.AllowedMentions.none())
+                     f"Дальше: `/media panel` отправляет сообщение с кнопками."))
+    await interaction.followup.send(embed=embed, ephemeral=True,
+                                    allowed_mentions=discord.AllowedMentions.none())
 
 
 @media.command(name="panel", description="Отправить сообщение с кнопкой подписки (админ)")
@@ -4742,7 +4949,8 @@ async def media_panel(interaction: discord.Interaction):
         description=("Нажми **🔔 Получать уведомления**, и тебя будут тегать, когда кто-то выложит "
                      "новый ролик или стрим" + (f" в <#{cid}>" if cid else "") + ".\n"
                      "Не интересно? Нажми **🔕 Не получать**, и тегать тебя не будут.\n"
-                     "Выложить своё: команда `/media post`."))
+                     "Хочешь выкладывать свои ролики и стримы? Нажми **🎥 Стать медиа** и оставь ссылку "
+                     "на свой канал. После этого выкладывай командой `/media post`."))
     await interaction.channel.send(embed=embed, view=MediaPanelView())
     await interaction.response.send_message("Панель отправлена ✅", ephemeral=True)
 
