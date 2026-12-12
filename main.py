@@ -18,6 +18,9 @@ from discord.ext import commands, tasks
 # Многое из этого теперь меняется командой /settings, а здесь лежат значения по умолчанию.
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
+AUDIT_FILE = "audit_log.json"       # архив действий (ники, роли, важные события сервера)
+AUDIT_MAX = 5000                # сколько записей хранить
+AUDIT_DAYS = 90                 # и не дольше скольки дней
 STRUCT_FILE = "structure_backup.json"   # копии ролей и каналов сервера
 STRUCT_KEEP = 5                 # сколько последних копий структуры хранить
 RAID_TIMEOUT_MIN = 60           # на сколько минут мутить участников рейда
@@ -69,6 +72,7 @@ DEFAULT_SETTINGS = {
     "media_lock": True,         # писать в медиа-канале может только роль «Медиа»
     "media_approval": True,     # заявки «Стать медиа» проверяет модератор (иначе роль выдаётся сразу)
     "media_review": None,       # id канала для заявок; пусто = канал журнала
+    "audit_to_channel": False,  # дублировать записи архива действий в канал журнала
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -208,9 +212,86 @@ def class_role_ids(member):
 _bg_tasks = set()
 
 
+AUDIT_KINDS = {
+    "nick": ("🏷", "Ники"), "roles": ("🛡", "Роли участников"), "role_def": ("🎭", "Настройки ролей"),
+    "channel": ("📁", "Каналы"), "mod": ("🔨", "Модерация"), "join": ("🚪", "Заходы и выходы"),
+    "server": ("⚙️", "Сервер, боты, вебхуки"), "bot": ("🤖", "Действия через бота"),
+}
+_audit = []             # записи архива, от старых к новым
+_audit_dirty = False
+
+
+def load_audit():
+    global _audit
+    if os.path.exists(AUDIT_FILE):
+        try:
+            with open(AUDIT_FILE, encoding="utf-8") as f:
+                _audit = json.load(f)
+        except Exception as e:
+            print("Не удалось прочитать архив действий:", e)
+            _audit = []
+
+
+def flush_audit():
+    global _audit_dirty
+    if not _audit_dirty:
+        return
+    tmp = AUDIT_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_audit, f, ensure_ascii=False)
+    os.replace(tmp, AUDIT_FILE)
+    _audit_dirty = False
+
+
+def _audit_names(ids):
+    names = []
+    for uid in ids:
+        user = bot.get_user(uid)
+        if user is None:
+            for g in bot.guilds:
+                user = g.get_member(uid)
+                if user:
+                    break
+        if user is not None:
+            names.append(getattr(user, "display_name", None) or user.name)
+            names.append(user.name)
+    return " ".join(names)
+
+
+def audit_add(kind, text, ids=()):
+    """Добавляет запись в архив действий. Быстрая и синхронная: ничего не отправляет в Discord."""
+    global _audit_dirty
+    all_ids = {int(i) for i in ids} | {int(x) for x in re.findall(r"<@!?(\d+)>", text)}
+    _audit.append({"t": int(time.time()), "k": kind, "x": text[:300],
+                   "i": sorted(all_ids), "n": _audit_names(all_ids)[:200]})
+    cutoff = time.time() - AUDIT_DAYS * 86400
+    while len(_audit) > AUDIT_MAX or (_audit and _audit[0]["t"] < cutoff):
+        _audit.pop(0)
+    _audit_dirty = True
+
+
+def audit_query(kind=None, query="", user_id=None):
+    q = query.strip().lower()
+    result = []
+    for e in reversed(_audit):
+        if kind and e["k"] != kind:
+            continue
+        if user_id and user_id not in e["i"]:
+            continue
+        if q and q not in (e["x"] + " " + e.get("n", "")).lower() and q not in [str(i) for i in e["i"]]:
+            continue
+        result.append(e)
+    return result
+
+
 def log(text):
-    """Пишет строку в канал журнала (если он настроен). Не задерживает основное действие."""
-    if not cfg("log_channel"):
+    """Записывает действие в архив (/audit). В канал журнала пишет только если включено дублирование."""
+    kind = "nick" if text.startswith("🏷") else ("mod" if text.startswith("🚨") else "bot")
+    try:
+        audit_add(kind, text)
+    except Exception as e:
+        print("Ошибка архива действий:", e)
+    if not cfg("log_channel") or not cfg("audit_to_channel"):
         return
     task = asyncio.create_task(_send_log(text))
     _bg_tasks.add(task)
@@ -1422,6 +1503,7 @@ class Bot(commands.Bot):
 
     async def setup_hook(self):
         old_ver = load()
+        load_audit()
         panel_view = PanelView()
         if panel_view.children:
             self.add_view(panel_view)
@@ -1443,6 +1525,7 @@ class Bot(commands.Bot):
         backup_loop.start()
         struct_loop.start()
         autoclean_loop.start()
+        audit_flush_loop.start()
         giveaway_loop.start()
         birthday_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
@@ -2126,10 +2209,24 @@ async def autonormalize(member):
 @bot.event
 async def on_member_join(member: discord.Member):
     try:
+        if not member.bot:
+            audit_add("join", f"Зашёл(ла) <@{member.id}> ({member.name}), аккаунт создан <t:{int(member.created_at.timestamp())}:R>")
+    except Exception as e:
+        print("Ошибка архива действий:", e)
+    try:
         await raid_check(member)
     except Exception as e:
         print("Ошибка защиты от рейда:", e)
     await autonormalize(member)
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    try:
+        if not member.bot:
+            audit_add("join", f"Вышел(ла) <@{member.id}> ({member.name}, ник: {member.nick or '—'})")
+    except Exception as e:
+        print("Ошибка архива действий:", e)
 
 
 @bot.event
@@ -2494,6 +2591,10 @@ async def an_punish(guild, user_id, why):
 
 @bot.event
 async def on_audit_log_entry_create(entry: discord.AuditLogEntry):
+    try:
+        audit_from_entry(entry)
+    except Exception as e:
+        print("Ошибка архива действий:", e)
     if not cfg("an_on"):
         return
     cat = an_category(entry)
@@ -4971,6 +5072,230 @@ async def media_panel(interaction: discord.Interaction):
 
 
 bot.tree.add_command(media)
+
+
+# ---------------- Архив действий (аудит) ----------------
+_MISSING = object()
+ROLE_ATTRS = {"name": "название", "color": "цвет", "hoist": "отдельно в списке", "mentionable": "упоминаемая",
+              "permissions": "права"}
+CHAN_ATTRS = {"name": "название", "topic": "тема", "nsfw": "возрастной", "slowmode_delay": "медленный режим",
+              "rate_limit_per_user": "медленный режим", "bitrate": "битрейт", "user_limit": "лимит"}
+
+
+def diff_dict(d):
+    try:
+        return dict(iter(d))
+    except TypeError:
+        return dict(vars(d))
+
+
+def _tname(entry, a, b):
+    for src in (a, b):
+        if src.get("name"):
+            return str(src["name"])
+    t = entry.target
+    return str(getattr(t, "name", None) or getattr(t, "id", "?"))
+
+
+def _rolenames(items):
+    return ", ".join(getattr(r, "name", None) or f"id{getattr(r, 'id', '?')}" for r in items)
+
+
+def _perm_diff(before, after):
+    try:
+        added = [n for n, v in after if v and not getattr(before, n, False)]
+        removed = [n for n, v in before if v and not getattr(after, n, False)]
+    except TypeError:
+        return ""
+    out = []
+    if added:
+        out.append("+" + ", ".join(added))
+    if removed:
+        out.append("−" + ", ".join(removed))
+    return " ".join(out)
+
+
+def audit_from_entry(entry):
+    """Переводит запись журнала аудита Discord в строку нашего архива (только важное)."""
+    A = discord.AuditLogAction
+    act = entry.action
+    actor = entry.user_id
+    tid = getattr(entry.target, "id", None)
+    by = f" (кто: <@{actor}>)" if actor and actor != tid else ""
+    reason = f" Причина: {entry.reason}" if entry.reason else ""
+    a, b = diff_dict(entry.after), diff_dict(entry.before)
+
+    if act == A.member_update:
+        if "nick" in a:
+            if actor == bot.user.id:        # массовые смены ботом уже записаны отдельной строкой
+                return
+            audit_add("nick", f"Ник <@{tid}>: «{b.get('nick') or '—'}» → «{a.get('nick') or '—'}»{by}")
+        elif "timed_out_until" in a:
+            until = a["timed_out_until"]
+            text = (f"Тайм-аут <@{tid}> до <t:{int(until.timestamp())}:f>" if until else f"Тайм-аут снят с <@{tid}>")
+            audit_add("mod", text + by + reason)
+    elif act == A.member_role_update:
+        added, removed = a.get("roles", []), b.get("roles", [])
+        parts = []
+        if added:
+            parts.append("+ " + _rolenames(added))
+        if removed:
+            parts.append("− " + _rolenames(removed))
+        if parts:
+            audit_add("roles", f"Роли <@{tid}>: " + "; ".join(parts) + by)
+    elif act == A.kick:
+        audit_add("mod", f"Кик <@{tid}>{by}{reason}")
+    elif act == A.ban:
+        audit_add("mod", f"Бан <@{tid}>{by}{reason}")
+    elif act == A.unban:
+        audit_add("mod", f"Разбан <@{tid}>{by}{reason}")
+    elif act == A.member_prune:
+        audit_add("mod", f"Чистка неактивных: удалено {getattr(entry.extra, 'members_removed', '?')}{by}")
+    elif act == A.role_create:
+        audit_add("role_def", f"Создана роль «{_tname(entry, a, b)}»{by}")
+    elif act == A.role_delete:
+        audit_add("role_def", f"Удалена роль «{_tname(entry, a, b)}»{by}")
+    elif act == A.role_update:
+        parts = []
+        if "permissions" in a and "permissions" in b:
+            parts.append("права " + (_perm_diff(b["permissions"], a["permissions"]) or "изменены"))
+        parts += [ROLE_ATTRS[k] for k in a if k in ROLE_ATTRS and k != "permissions"]
+        if parts:
+            audit_add("role_def", f"Роль «{_tname(entry, a, b)}»: " + ", ".join(parts) + by)
+    elif act in (A.channel_create, A.channel_delete):
+        verb = "Создан" if act == A.channel_create else "Удалён"
+        audit_add("channel", f"{verb} канал «{_tname(entry, a, b)}»{by}")
+    elif act == A.channel_update:
+        parts = sorted({CHAN_ATTRS[k] for k in a if k in CHAN_ATTRS})
+        if parts:
+            audit_add("channel", f"Канал «{_tname(entry, a, b)}»: изменено " + ", ".join(parts) + by)
+    elif act in (A.overwrite_create, A.overwrite_update, A.overwrite_delete):
+        audit_add("channel", f"Права доступа канала «{getattr(entry.target, 'name', '?')}» изменены{by}")
+    elif act == A.guild_update:
+        parts = [k for k in a if k not in ("icon", "banner", "splash")][:5]
+        audit_add("server", "Настройки сервера изменены: " + (", ".join(parts) or "—") + by)
+    elif act == A.bot_add:
+        audit_add("server", f"Добавлен бот <@{tid}>{by}")
+    elif act in (A.webhook_create, A.webhook_delete):
+        verb = "создан" if act == A.webhook_create else "удалён"
+        audit_add("server", f"Вебхук {verb}: «{_tname(entry, a, b)}»{by}")
+
+
+@tasks.loop(seconds=60)
+async def audit_flush_loop():
+    try:
+        flush_audit()
+    except Exception as e:
+        print("Не удалось сохранить архив действий:", e)
+
+
+AUDIT_PAGE = 10
+
+
+class AuditSearchModal(discord.ui.Modal):
+    def __init__(self, view):
+        super().__init__(title="Поиск в архиве")
+        self.view = view
+        self.q = discord.ui.TextInput(label="Имя, ник или текст", default=view.query, required=False, max_length=60)
+        self.add_item(self.q)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        v = AuditView(self.view.owner, self.view.kind, self.q.value.strip(), self.view.user_id)
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+
+
+class AuditView(OwnerView):
+    def __init__(self, owner, kind=None, query="", user_id=None, page=0):
+        super().__init__(owner)
+        self.kind, self.query, self.user_id = kind, query, user_id
+        self.items = audit_query(kind, query, user_id)
+        self.pages = max(1, -(-len(self.items) // AUDIT_PAGE))
+        self.page = max(0, min(page, self.pages - 1))
+        opts = [discord.SelectOption(label="Все события", value="all", default=kind is None, emoji="🗂")]
+        for k, (icon, label) in AUDIT_KINDS.items():
+            opts.append(discord.SelectOption(label=label, value=k, emoji=icon, default=(kind == k)))
+        self.kind_select.options = opts
+        self.prev_btn.disabled = self.page == 0
+        self.next_btn.disabled = self.page >= self.pages - 1
+        on = cfg("audit_to_channel")
+        self.chan_btn.label = "Дублировать в канал: вкл" if on else "Дублировать в канал: выкл"
+        self.chan_btn.style = discord.ButtonStyle.primary if on else discord.ButtonStyle.secondary
+
+    def embed(self):
+        chunk = self.items[self.page * AUDIT_PAGE:(self.page + 1) * AUDIT_PAGE]
+        lines = []
+        for e in chunk:
+            icon = AUDIT_KINDS.get(e["k"], ("•", ""))[0]
+            lines.append(f"<t:{e['t']}:d> <t:{e['t']}:T> {icon} {e['x']}"[:300])
+        embed = discord.Embed(title="🗂 Архив действий", color=discord.Color.dark_blue(),
+                              description="\n".join(lines) or "Записей не найдено.")
+        flt = []
+        if self.kind:
+            flt.append(AUDIT_KINDS[self.kind][1])
+        if self.user_id:
+            flt.append(f"участник <@{self.user_id}>")
+        if self.query:
+            flt.append(f"«{self.query}»")
+        if flt:
+            embed.add_field(name="Фильтр", value=", ".join(flt), inline=False)
+        embed.set_footer(text=f"Стр. {self.page + 1}/{self.pages} • найдено {len(self.items)} • "
+                              f"хранится до {AUDIT_DAYS} дн. / {AUDIT_MAX} записей")
+        return embed
+
+    def _new(self, **kw):
+        args = {"kind": self.kind, "query": self.query, "user_id": self.user_id, "page": 0}
+        args.update(kw)
+        return AuditView(self.owner, args["kind"], args["query"], args["user_id"], args["page"])
+
+    @discord.ui.select(placeholder="Тип событий", options=[discord.SelectOption(label="Все события", value="all")], row=0)
+    async def kind_select(self, interaction: discord.Interaction, select: discord.ui.Select):
+        v = self._new(kind=None if select.values[0] == "all" else select.values[0])
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+
+    @discord.ui.select(cls=discord.ui.UserSelect, placeholder="Искать по участнику Discord",
+                       min_values=0, max_values=1, row=1)
+    async def user_select(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
+        v = self._new(user_id=select.values[0].id if select.values else None)
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+
+    @discord.ui.button(label="Назад", emoji="◀️", style=discord.ButtonStyle.secondary, row=2)
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        v = self._new(page=self.page - 1)
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+
+    @discord.ui.button(label="Вперёд", emoji="▶️", style=discord.ButtonStyle.secondary, row=2)
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        v = self._new(page=self.page + 1)
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+
+    @discord.ui.button(label="Поиск по имени", emoji="🔎", style=discord.ButtonStyle.primary, row=2)
+    async def search_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(AuditSearchModal(self))
+
+    @discord.ui.button(label="Сбросить", emoji="♻️", style=discord.ButtonStyle.secondary, row=2)
+    async def reset_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        v = AuditView(self.owner)
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+
+    @discord.ui.button(label="Дублировать в канал: выкл", style=discord.ButtonStyle.secondary, row=3)
+    async def chan_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with lock:
+            data["settings"]["audit_to_channel"] = not cfg("audit_to_channel")
+            save()
+        v = self._new(page=self.page)
+        await interaction.response.edit_message(embed=v.embed(), view=v)
+        if cfg("audit_to_channel") and not cfg("log_channel"):
+            await interaction.followup.send("Канал журнала не задан: выбери его в `/settings`.", ephemeral=True)
+
+
+@bot.tree.command(name="audit", description="Архив действий: ники, роли, важные события сервера (скрытый)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def audit_cmd(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    view = AuditView(interaction.user.id)
+    await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
 
 
 @bot.event
