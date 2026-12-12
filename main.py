@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import os
+import random
 import re
 import time
 from datetime import datetime, timedelta
@@ -1416,6 +1417,8 @@ class Bot(commands.Bot):
         self.add_view(RaidView())
         self.add_view(ClosedView())
         self.add_view(DismissView())
+        self.add_view(GiveawayView())
+        self.add_view(GwReviewView())
         try:
             synced = await self.tree.sync()
             print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
@@ -1426,6 +1429,7 @@ class Bot(commands.Bot):
         backup_loop.start()
         struct_loop.start()
         autoclean_loop.start()
+        giveaway_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
                 await refresh_panels()
@@ -3390,6 +3394,700 @@ async def archive_cmd(interaction: discord.Interaction, boss: str = None, user: 
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     view = ArchiveView(boss.strip() if boss else None, user.id if user else None)
     await interaction.response.send_message(embed=view.embed, view=view, ephemeral=True)
+
+
+# ---------------- Розыгрыши ----------------
+GW_KEEP_DAYS = 60        # сколько дней хранить завершённые розыгрыши (для перевыбора победителя)
+GW_MAX_WINNERS = 20
+
+
+def gw_store():
+    return data.setdefault("giveaways", {})
+
+
+def gw_reviews():
+    return data.setdefault("gw_reviews", {})
+
+
+def parse_end(text):
+    """Конец розыгрыша: «2д», «12ч», «1д 12ч 30м», «20:00» или «14.12 20:00». Возвращает метку времени."""
+    t = text.strip().lower()
+    m = re.fullmatch(r"(?:(\d+)\s*(?:д|d))?\s*(?:(\d+)\s*(?:ч|h))?\s*(?:(\d+)\s*(?:м|m))?", t)
+    if m and any(m.groups()):
+        d, h, mi = (int(x or 0) for x in m.groups())
+        delta = timedelta(days=d, hours=h, minutes=mi)
+        if delta.total_seconds() > 0:
+            return int((now_dt() + delta).timestamp())
+    dt = parse_time(t)
+    return int(dt.timestamp()) if dt else None
+
+
+def gw_counts(g):
+    c = {"ok": 0, "pending": 0, "rejected": 0}
+    for e in g["entries"].values():
+        c[e["s"]] = c.get(e["s"], 0) + 1
+    return c
+
+
+def gw_requirements(g):
+    reqs = []
+    if g["proof"]:
+        reqs.append("📸 нужны доказательства (скриншот), их проверяет модератор")
+    if g["min_days"]:
+        reqs.append(f"⏳ на сервере не меньше {g['min_days']} дн.")
+    if g["role"]:
+        reqs.append(f"🏷 нужна роль <@&{g['role']}>")
+    return reqs
+
+
+def gw_embed(g):
+    ended = g["ended"]
+    embed = discord.Embed(
+        title=f"🎁 {g['prize']}",
+        description=g.get("desc") or None,
+        color=discord.Color.dark_grey() if ended else discord.Color.gold())
+    embed.add_field(name="🏆 Победителей", value=str(g["winners"]), inline=True)
+    if ended:
+        embed.add_field(name="🏁 Завершён", value=f"<t:{g['ends']}:f>", inline=True)
+    else:
+        embed.add_field(name="⏰ Завершится", value=f"<t:{g['ends']}:f>\n(<t:{g['ends']}:R>)", inline=True)
+    embed.add_field(name="👥 Участников", value=str(gw_counts(g)["ok"]), inline=True)
+    reqs = gw_requirements(g)
+    if reqs:
+        embed.add_field(name="Условия участия", value="\n".join(reqs), inline=False)
+    if ended:
+        win = g.get("winners_list") or []
+        embed.add_field(name="🎉 Победители",
+                        value=" ".join(f"<@{u}>" for u in win) or "никто не участвовал", inline=False)
+    embed.add_field(name="👤 Организатор", value=f"<@{g['host']}>", inline=True)
+    return embed
+
+
+def gw_check(g, member):
+    """Подходит ли участник по ограничениям. Возвращает текст ошибки или None."""
+    if g["min_days"]:
+        joined = member.joined_at
+        if joined is None or (discord.utils.utcnow() - joined).days < g["min_days"]:
+            return f"Для участия нужно быть на сервере не меньше {g['min_days']} дн."
+    if g["role"] and not any(str(r.id) == str(g["role"]) for r in member.roles):
+        return "Для участия нужна особая роль."
+    return None
+
+
+async def gw_update_message(g, gid):
+    try:
+        channel = bot.get_channel(g["channel"]) or await bot.fetch_channel(g["channel"])
+        await channel.get_partial_message(int(gid)).edit(embed=gw_embed(g))
+    except discord.HTTPException:
+        pass
+
+
+async def gw_finish(gid):
+    """Подводит итоги: выбирает победителей, правит сообщение, объявляет. Возвращает список победителей."""
+    async with lock:
+        g = gw_store().get(gid)
+        if not g or g["ended"]:
+            return None
+        guild = bot.get_guild(g["guild"])
+        pool = [int(u) for u, e in g["entries"].items() if e["s"] == "ok"]
+        if guild:
+            pool = [u for u in pool if guild.get_member(u)]
+        n = min(g["winners"], len(pool))
+        win = random.SystemRandom().sample(pool, n) if n else []
+        g["ended"] = True
+        g["winners_list"] = win
+        save()
+    try:
+        channel = bot.get_channel(g["channel"]) or await bot.fetch_channel(g["channel"])
+        msg = channel.get_partial_message(int(gid))
+        await msg.edit(embed=gw_embed(g), view=None)
+        if win:
+            text = f"🎉 Розыгрыш **{g['prize']}** завершён! Победители: " + " ".join(f"<@{u}>" for u in win)
+        else:
+            text = f"😔 В розыгрыше **{g['prize']}** никто не участвовал, победителей нет."
+        try:
+            await msg.reply(text, allowed_mentions=discord.AllowedMentions(users=True), mention_author=False)
+        except discord.HTTPException:
+            await channel.send(text, allowed_mentions=discord.AllowedMentions(users=True))
+    except discord.HTTPException as e:
+        print("Розыгрыш: не удалось объявить итоги:", e)
+    log(f"🎁 Розыгрыш **{g['prize']}** завершён, победителей: {len(win)}")
+    return win
+
+
+def gw_remove(gid):
+    gw_store().pop(gid, None)
+    for k, v in list(gw_reviews().items()):
+        if v["g"] == gid:
+            del gw_reviews()[k]
+
+
+@tasks.loop(seconds=30)
+async def giveaway_loop():
+    now = time.time()
+    for gid, g in list(gw_store().items()):
+        try:
+            if not g["ended"] and g["ends"] <= now:
+                await gw_finish(gid)
+            elif g["ended"] and g["ends"] + GW_KEEP_DAYS * 86400 < now:
+                async with lock:
+                    gw_remove(gid)
+                    save()
+        except Exception as e:
+            print("Ошибка розыгрыша:", e)
+
+
+@giveaway_loop.before_loop
+async def before_giveaway_loop():
+    await bot.wait_until_ready()
+
+
+# ----- Участие -----
+class GwProofModal(discord.ui.Modal):
+    """Окошко с загрузкой скриншотов для розыгрыша с доказательствами."""
+
+    def __init__(self, gid, prize):
+        super().__init__(title=f"Участие: {prize}"[:45])
+        self.gid = gid
+        self.shots = discord.ui.FileUpload(custom_id="shots", min_values=1, max_values=3)
+        self.note = discord.ui.TextInput(
+            custom_id="note", required=False, max_length=200,
+            placeholder="Например, ник на YouTube (необязательно)")
+        self.add_item(discord.ui.Label(
+            text="Скриншоты выполненных условий", component=self.shots,
+            description="До 3 картинок: подписка, лайк и т. д."))
+        self.add_item(discord.ui.Label(text="Комментарий", component=self.note))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        g = gw_store().get(self.gid)
+        if not g or g["ended"]:
+            return await interaction.followup.send("Розыгрыш уже завершён.", ephemeral=True)
+        err = gw_check(g, interaction.user)
+        if err:
+            return await interaction.followup.send(err, ephemeral=True)
+        review = bot.get_channel(int(g["review"])) if g.get("review") else None
+        if review is None:
+            return await interaction.followup.send(
+                "Канал проверки заявок недоступен. Сообщи администрации.", ephemeral=True)
+
+        files = []
+        for i, a in enumerate(self.shots.values, 1):
+            ext = os.path.splitext(a.filename)[1][:6] or ".png"
+            try:
+                files.append(await a.to_file(filename=f"proof{i}{ext}"))
+            except discord.HTTPException:
+                pass
+        if not files:
+            return await interaction.followup.send("Не удалось загрузить файлы, попробуй ещё раз.", ephemeral=True)
+
+        note = self.note.value.strip()
+        embed = discord.Embed(
+            title="📥 Заявка на розыгрыш", color=discord.Color.orange(),
+            description=f"{interaction.user.mention} · **{g['prize']}**\n"
+                        f"https://discord.com/channels/{g['guild']}/{g['channel']}/{self.gid}")
+        if note:
+            embed.add_field(name="Комментарий", value=note, inline=False)
+        embed.add_field(name="Условия", value=(g.get("desc") or "—")[:1000], inline=False)
+        if files[0].filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            embed.set_image(url=f"attachment://{files[0].filename}")
+        try:
+            msg = await review.send(embed=embed, files=files, view=GwReviewView())
+        except discord.HTTPException:
+            return await interaction.followup.send(
+                "Не удалось отправить заявку модераторам. Сообщи администрации.", ephemeral=True)
+        async with lock:
+            g = gw_store().get(self.gid)
+            if not g or g["ended"]:
+                return await interaction.followup.send("Розыгрыш уже завершён.", ephemeral=True)
+            g["entries"][str(interaction.user.id)] = {"s": "pending", "rv": msg.id}
+            gw_reviews()[str(msg.id)] = {"g": self.gid, "u": str(interaction.user.id)}
+            save()
+        log(f"📥 {interaction.user.mention} подал(а) заявку на розыгрыш **{g['prize']}**")
+        await interaction.followup.send(
+            "📨 Заявка отправлена на проверку. Тебе придёт сообщение о результате в личку "
+            "(или загляни в розыгрыш позже).", ephemeral=True)
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Участвовать", style=discord.ButtonStyle.success, emoji="🎁", custom_id="gw:join")
+    async def join(self, interaction: discord.Interaction, button: discord.ui.Button):
+        gid = str(interaction.message.id)
+        g = gw_store().get(gid)
+        if not g or g["ended"]:
+            return await interaction.response.send_message("Розыгрыш завершён.", ephemeral=True)
+        err = gw_check(g, interaction.user)
+        if err:
+            return await interaction.response.send_message(err, ephemeral=True)
+        e = g["entries"].get(str(interaction.user.id))
+        if e and e["s"] == "ok":
+            return await interaction.response.send_message("Ты уже участвуешь ✅", ephemeral=True)
+        if e and e["s"] == "pending":
+            return await interaction.response.send_message("Твоя заявка на проверке ⏳", ephemeral=True)
+        if g["proof"]:
+            return await interaction.response.send_modal(GwProofModal(gid, g["prize"]))
+        async with lock:
+            g["entries"][str(interaction.user.id)] = {"s": "ok"}
+            save()
+        await interaction.response.send_message("Ты участвуешь в розыгрыше ✅", ephemeral=True)
+        await gw_update_message(g, gid)
+
+    @discord.ui.button(label="Выйти", style=discord.ButtonStyle.secondary, emoji="🚪", custom_id="gw:leave")
+    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button):
+        gid = str(interaction.message.id)
+        g = gw_store().get(gid)
+        if not g or g["ended"]:
+            return await interaction.response.send_message("Розыгрыш завершён.", ephemeral=True)
+        async with lock:
+            gone = g["entries"].pop(str(interaction.user.id), None)
+            save()
+        if not gone:
+            return await interaction.response.send_message("Ты не участвуешь.", ephemeral=True)
+        await interaction.response.send_message("Ты вышел(ла) из розыгрыша.", ephemeral=True)
+        await gw_update_message(g, gid)
+
+
+# ----- Проверка заявок -----
+async def gw_decide(interaction, ok, reason=""):
+    """Принять или отклонить заявку. Вызывается кнопкой или окном причины."""
+    msg = interaction.message
+    async with lock:
+        rv = gw_reviews().get(str(msg.id))
+        g = gw_store().get(rv["g"]) if rv else None
+        e = g["entries"].get(rv["u"]) if g else None
+        if not rv or not g or not e or e.get("rv") != msg.id:
+            problem = "Заявка уже не актуальна (участник вышел или розыгрыш удалён)."
+            if rv:
+                gw_reviews().pop(str(msg.id), None)
+                save()
+        elif g["ended"]:
+            problem = "Розыгрыш уже завершён."
+        else:
+            problem = None
+            e["s"] = "ok" if ok else "rejected"
+            e.pop("rv", None)
+            gw_reviews().pop(str(msg.id), None)
+            save()
+    if problem:
+        await interaction.response.edit_message(view=None)
+        return await interaction.followup.send(problem, ephemeral=True)
+
+    embed = msg.embeds[0] if msg.embeds else discord.Embed()
+    embed.color = discord.Color.green() if ok else discord.Color.red()
+    verdict = ("✅ Принято" if ok else "❌ Отклонено") + f" — {interaction.user.mention}"
+    if reason:
+        verdict += f"\nПричина: {reason}"
+    embed.add_field(name="Результат", value=verdict, inline=False)
+    await interaction.response.edit_message(embed=embed, view=None)
+
+    uid = int(rv["u"])
+    try:
+        user = bot.get_user(uid) or await bot.fetch_user(uid)
+        if ok:
+            await user.send(f"✅ Твоя заявка на розыгрыш **{g['prize']}** принята. Ты участвуешь!")
+        else:
+            text = f"❌ Твоя заявка на розыгрыш **{g['prize']}** отклонена."
+            if reason:
+                text += f"\nПричина: {reason}"
+            text += "\nМожно подать новую заявку, пока розыгрыш идёт."
+            await user.send(text)
+    except discord.HTTPException:
+        pass
+    await gw_update_message(g, rv["g"])
+    log(f"{'✅' if ok else '❌'} {interaction.user.mention} {'принял(а)' if ok else 'отклонил(а)'} "
+        f"заявку <@{uid}> на розыгрыш **{g['prize']}**")
+
+
+class GwRejectModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Отклонить заявку")
+        self.reason = discord.ui.TextInput(
+            label="Причина (необязательно)", required=False, max_length=200,
+            placeholder="Например: лайк не виден на скриншоте")
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await gw_decide(interaction, False, self.reason.value.strip())
+
+
+class GwReviewView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Принять", style=discord.ButtonStyle.success, emoji="✅", custom_id="gw:ok")
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_registrar(interaction.user):
+            return await interaction.response.send_message("Проверять заявки могут регистраторы и админы.", ephemeral=True)
+        await gw_decide(interaction, True)
+
+    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger, emoji="❌", custom_id="gw:no")
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_registrar(interaction.user):
+            return await interaction.response.send_message("Проверять заявки могут регистраторы и админы.", ephemeral=True)
+        await interaction.response.send_modal(GwRejectModal())
+
+
+# ----- Меню администратора -----
+class OwnerView(discord.ui.View):
+    """Базовое меню: нажимать может только тот, кто его открыл."""
+
+    def __init__(self, owner, timeout=900):
+        super().__init__(timeout=timeout)
+        self.owner = owner
+
+    async def interaction_check(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner:
+            await interaction.response.send_message("Это меню другого администратора.", ephemeral=True)
+            return False
+        return True
+
+
+def new_draft():
+    return {"prize": "", "winners": 1, "ends": None, "desc": "", "min_days": 0,
+            "proof": False, "role": None, "review": None}
+
+
+class GwMainModal(discord.ui.Modal):
+    def __init__(self, view, prefill=None):
+        super().__init__(title="Розыгрыш: основное")
+        self.view = view
+        d = view.d
+        p = prefill or {}
+        self.prize = discord.ui.TextInput(label="Приз", default=p.get("prize", d["prize"]), max_length=100)
+        self.winners = discord.ui.TextInput(
+            label=f"Сколько победителей (1–{GW_MAX_WINNERS})", default=p.get("winners", str(d["winners"])), max_length=2)
+        self.ends = discord.ui.TextInput(
+            label="Конец: 2д, 12ч, 20:00 или 14.12 20:00", default=p.get("ends", ""), max_length=20)
+        self.desc = discord.ui.TextInput(
+            label="Условия и описание (текст, ссылки)", style=discord.TextStyle.paragraph, required=False,
+            default=p.get("desc", d["desc"]), max_length=1000,
+            placeholder="Подпишись на канал, поставь лайк на видео: https://...")
+        self.min_days = discord.ui.TextInput(
+            label="Мин. дней на сервере (0 = без ограничения)", default=p.get("min_days", str(d["min_days"])),
+            max_length=4)
+        for item in (self.prize, self.winners, self.ends, self.desc, self.min_days):
+            self.add_item(item)
+
+    async def fail(self, interaction, text):
+        prefill = {"prize": self.prize.value, "winners": self.winners.value, "ends": self.ends.value,
+                   "desc": self.desc.value, "min_days": self.min_days.value}
+        await interaction.response.send_message(
+            text, view=RetryView(lambda: GwMainModal(self.view, prefill)), ephemeral=True)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        prize = self.prize.value.strip()
+        if not prize:
+            return await self.fail(interaction, "Укажи приз.")
+        try:
+            winners = int(self.winners.value.strip())
+            min_days = int(self.min_days.value.strip() or 0)
+        except ValueError:
+            return await self.fail(interaction, "Победители и дни должны быть числами.")
+        if not 1 <= winners <= GW_MAX_WINNERS:
+            return await self.fail(interaction, f"Победителей: от 1 до {GW_MAX_WINNERS}.")
+        if not 0 <= min_days <= 3650:
+            return await self.fail(interaction, "Дни на сервере: от 0 до 3650.")
+        ends = parse_end(self.ends.value)
+        if ends is None:
+            return await self.fail(interaction, "Не понял время конца. Примеры: `2д`, `12ч`, `20:00`, `14.12 20:00`.")
+        if ends < time.time() + 60:
+            return await self.fail(interaction, "Конец должен быть минимум через минуту.")
+        d = self.view.d
+        d.update(prize=prize, winners=winners, ends=ends, desc=self.desc.value.strip(), min_days=min_days)
+        await interaction.response.edit_message(embed=self.view.embed(), view=self.view)
+
+
+class GwDraftView(OwnerView):
+    """Настройка нового розыгрыша."""
+
+    def __init__(self, owner, channel):
+        super().__init__(owner)
+        self.d = new_draft()
+        self.channel = channel
+        self.d["review"] = int(cfg("log_channel")) if cfg("log_channel") else None
+        self._sync()
+
+    def embed(self):
+        d = self.d
+        e = discord.Embed(title="🎁 Новый розыгрыш", color=discord.Color.gold(),
+                          description="Настрой розыгрыш кнопками ниже и нажми «Опубликовать».")
+        e.add_field(name="Приз", value=d["prize"] or "⚠️ не задан", inline=True)
+        e.add_field(name="Победителей", value=str(d["winners"]), inline=True)
+        e.add_field(name="Конец", value=f"<t:{d['ends']}:f>" if d["ends"] else "⚠️ не задан", inline=True)
+        e.add_field(name="Условия", value=d["desc"] or "—", inline=False)
+        e.add_field(name="Доказательства", value=("📸 нужны (скриншот + проверка модератором)"
+                                                  if d["proof"] else "не нужны, участие по кнопке"), inline=True)
+        e.add_field(name="Мин. дней на сервере", value=str(d["min_days"] or "—"), inline=True)
+        e.add_field(name="Нужная роль", value=f"<@&{d['role']}>" if d["role"] else "—", inline=True)
+        if d["proof"]:
+            e.add_field(name="Канал проверки",
+                        value=f"<#{d['review']}>" if d["review"] else "⚠️ выбери канал ниже", inline=True)
+        e.add_field(name="Опубликуется в", value=self.channel.mention, inline=True)
+        return e
+
+    def _sync(self):
+        self.proof_btn.label = "Доказательства: вкл" if self.d["proof"] else "Доказательства: выкл"
+        self.proof_btn.style = discord.ButtonStyle.primary if self.d["proof"] else discord.ButtonStyle.secondary
+        self.review_select.disabled = not self.d["proof"]
+
+    @discord.ui.button(label="Основное", style=discord.ButtonStyle.primary, emoji="✏️", row=0)
+    async def main_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(GwMainModal(self))
+
+    @discord.ui.button(label="Доказательства: выкл", style=discord.ButtonStyle.secondary, emoji="📸", row=0)
+    async def proof_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.d["proof"] = not self.d["proof"]
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Опубликовать", style=discord.ButtonStyle.success, emoji="🚀", row=0)
+    async def publish(self, interaction: discord.Interaction, button: discord.ui.Button):
+        d = self.d
+        problems = []
+        if not d["prize"]:
+            problems.append("не задан приз")
+        if not d["ends"] or d["ends"] < time.time() + 30:
+            problems.append("не задан конец (или он уже прошёл)")
+        if d["proof"] and not d["review"]:
+            problems.append("не выбран канал проверки заявок")
+        me = interaction.guild.me
+        perms = self.channel.permissions_for(me)
+        if not (perms.send_messages and perms.embed_links):
+            problems.append(f"у бота нет прав писать и встраивать ссылки в {self.channel.mention}")
+        if d["proof"] and d["review"]:
+            rc = interaction.guild.get_channel(d["review"])
+            rp = rc.permissions_for(me) if rc else None
+            if rc is None or not (rp.send_messages and rp.embed_links and rp.attach_files):
+                problems.append("у бота нет прав в канале проверки (писать, встраивать ссылки, прикреплять файлы)")
+        if problems:
+            return await interaction.response.send_message("⚠️ " + "; ".join(problems) + ".", ephemeral=True)
+
+        g = {"prize": d["prize"], "winners": d["winners"], "ends": d["ends"], "desc": d["desc"],
+             "min_days": d["min_days"], "proof": d["proof"], "role": str(d["role"]) if d["role"] else None,
+             "review": str(d["review"]) if d["proof"] else None, "host": interaction.user.id,
+             "guild": interaction.guild.id, "channel": self.channel.id, "entries": {},
+             "ended": False, "winners_list": []}
+        await interaction.response.edit_message(content="🚀 Публикую…", embed=None, view=None)
+        try:
+            msg = await self.channel.send(embed=gw_embed(g), view=GiveawayView())
+        except discord.HTTPException:
+            return await interaction.edit_original_response(content="⚠️ Не удалось отправить сообщение в канал.")
+        async with lock:
+            gw_store()[str(msg.id)] = g
+            save()
+        log(f"🎁 {interaction.user.mention} запустил(а) розыгрыш **{g['prize']}** до <t:{g['ends']}:f>")
+        await interaction.edit_original_response(content=f"✅ Розыгрыш опубликован в {self.channel.mention}.")
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary, row=0)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", embed=None, view=None)
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Нужная роль для участия (необязательно)",
+                       min_values=0, max_values=1, row=1)
+    async def role_select(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
+        self.d["role"] = select.values[0].id if select.values else None
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, placeholder="Канал, куда придут заявки на проверку",
+                       channel_types=[discord.ChannelType.text], min_values=0, max_values=1, row=2)
+    async def review_select(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
+        self.d["review"] = select.values[0].id if select.values else None
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+
+def gw_manage_embed(gid, g):
+    c = gw_counts(g)
+    state = "🏁 завершён" if g["ended"] else f"🟢 идёт до <t:{g['ends']}:f>"
+    e = discord.Embed(title=f"🎁 {g['prize']}", color=discord.Color.gold(),
+                      description=f"{state}\n"
+                                  f"https://discord.com/channels/{g['guild']}/{g['channel']}/{gid}")
+    e.add_field(name="Участников (принято)", value=str(c["ok"]), inline=True)
+    if g["proof"]:
+        e.add_field(name="На проверке", value=str(c["pending"]), inline=True)
+        e.add_field(name="Отклонено", value=str(c["rejected"]), inline=True)
+    e.add_field(name="Победителей", value=str(g["winners"]), inline=True)
+    if g["ended"]:
+        e.add_field(name="🎉 Победители",
+                    value=" ".join(f"<@{u}>" for u in g["winners_list"]) or "нет", inline=False)
+    elif g["proof"] and c["pending"]:
+        e.add_field(name="⚠️", value="Проверь заявки до конца: непроверенные в розыгрыш не попадут.",
+                    inline=False)
+    return e
+
+
+class GwRerollView(OwnerView):
+    def __init__(self, owner, gid, guild):
+        super().__init__(owner)
+        self.gid = gid
+        g = gw_store()[gid]
+        opts = []
+        for u in g["winners_list"][:25]:
+            m = guild.get_member(u)
+            opts.append(discord.SelectOption(label=(m.display_name if m else str(u))[:100], value=str(u)))
+        sel = discord.ui.Select(placeholder="Кого заменить?", options=opts)
+        sel.callback = self.on_pick
+        self.add_item(sel)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        old = int(interaction.data["values"][0])
+        async with lock:
+            g = gw_store().get(self.gid)
+            if not g:
+                return await interaction.response.edit_message(content="Розыгрыш не найден.", view=None)
+            pool = [int(u) for u, e in g["entries"].items() if e["s"] == "ok"
+                    and int(u) not in g["winners_list"] and interaction.guild.get_member(int(u))]
+            if not pool:
+                return await interaction.response.edit_message(
+                    content="Больше нет подходящих участников для замены.", view=None)
+            new = random.SystemRandom().choice(pool)
+            g["winners_list"] = [new if u == old else u for u in g["winners_list"]]
+            save()
+        await interaction.response.edit_message(content=f"🔁 <@{old}> заменён на <@{new}>.", view=None)
+        await gw_update_message(g, self.gid)
+        try:
+            channel = bot.get_channel(g["channel"]) or await bot.fetch_channel(g["channel"])
+            await channel.get_partial_message(int(self.gid)).reply(
+                f"🔁 Перевыбор в розыгрыше **{g['prize']}**: вместо <@{old}> новый победитель — <@{new}>!",
+                allowed_mentions=discord.AllowedMentions(users=True), mention_author=False)
+        except discord.HTTPException:
+            pass
+        log(f"🔁 {interaction.user.mention} перевыбрал(а) победителя розыгрыша **{g['prize']}**")
+
+
+class GwDeleteConfirm(OwnerView):
+    def __init__(self, owner, gid):
+        super().__init__(owner, timeout=60)
+        self.gid = gid
+
+    @discord.ui.button(label="Да, удалить", style=discord.ButtonStyle.danger, emoji="🗑")
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        async with lock:
+            g = gw_store().get(self.gid)
+            gw_remove(self.gid)
+            save()
+        await interaction.response.edit_message(content="🗑 Розыгрыш удалён.", embed=None, view=None)
+        if g:
+            try:
+                channel = bot.get_channel(g["channel"]) or await bot.fetch_channel(g["channel"])
+                await channel.get_partial_message(int(self.gid)).delete()
+            except discord.HTTPException:
+                pass
+            log(f"🗑 {interaction.user.mention} удалил(а) розыгрыш **{g['prize']}**")
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="Отменено.", view=None)
+
+
+class GwManageView(OwnerView):
+    def __init__(self, owner, gid):
+        super().__init__(owner)
+        self.gid = gid
+        g = gw_store()[gid]
+        if not g["ended"]:
+            b = discord.ui.Button(label="Завершить сейчас", style=discord.ButtonStyle.success, emoji="🏁")
+            b.callback = self.on_finish
+            self.add_item(b)
+        elif g["winners_list"]:
+            b = discord.ui.Button(label="Перевыбрать победителя", style=discord.ButtonStyle.primary, emoji="🔁")
+            b.callback = self.on_reroll
+            self.add_item(b)
+        for label, emoji, cb, style in (
+                ("Участники", "👥", self.on_members, discord.ButtonStyle.secondary),
+                ("Удалить", "🗑", self.on_delete, discord.ButtonStyle.danger),
+                ("Назад", "⬅️", self.on_back, discord.ButtonStyle.secondary)):
+            b = discord.ui.Button(label=label, emoji=emoji, style=style)
+            b.callback = cb
+            self.add_item(b)
+
+    async def on_finish(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content="⏳ Подвожу итоги…", embed=None, view=None)
+        win = await gw_finish(self.gid)
+        g = gw_store().get(self.gid)
+        if g is None or win is None:
+            return await interaction.edit_original_response(content="Розыгрыш уже завершён.")
+        view = GwManageView(self.owner, self.gid)
+        await interaction.edit_original_response(content=None, embed=gw_manage_embed(self.gid, g), view=view)
+
+    async def on_reroll(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            "Выбери победителя, которого нужно заменить:",
+            view=GwRerollView(self.owner, self.gid, interaction.guild), ephemeral=True)
+
+    async def on_members(self, interaction: discord.Interaction):
+        g = gw_store().get(self.gid)
+        if not g:
+            return await interaction.response.send_message("Розыгрыш не найден.", ephemeral=True)
+        ok = [u for u, e in g["entries"].items() if e["s"] == "ok"]
+        pend = [u for u, e in g["entries"].items() if e["s"] == "pending"]
+        text = f"**Принято ({len(ok)}):** " + (" ".join(f"<@{u}>" for u in ok) or "—")
+        if pend:
+            text += f"\n**На проверке ({len(pend)}):** " + " ".join(f"<@{u}>" for u in pend)
+        if len(text) > 1900:
+            text = text[:1900].rsplit("<@", 1)[0] + "…"
+        await interaction.response.send_message(text, ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+
+    async def on_delete(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            "Удалить розыгрыш вместе с сообщением? Это нельзя отменить.",
+            view=GwDeleteConfirm(self.owner, self.gid), ephemeral=True)
+
+    async def on_back(self, interaction: discord.Interaction):
+        view = GwMenuView(self.owner)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
+
+class GwMenuView(OwnerView):
+    """Главное меню розыгрышей."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        items = sorted(gw_store().items(), key=lambda kv: (kv[1]["ended"], -kv[1]["ends"]))[:25]
+        if items:
+            opts = []
+            for gid, g in items:
+                state = "завершён" if g["ended"] else "идёт"
+                opts.append(discord.SelectOption(
+                    label=g["prize"][:100], value=gid,
+                    description=f"{state} · участников {gw_counts(g)['ok']}"))
+            sel = discord.ui.Select(placeholder="Управление розыгрышем…", options=opts, row=1)
+            sel.callback = self.on_pick
+            self.add_item(sel)
+
+    def embed(self):
+        store = gw_store()
+        active = sum(1 for g in store.values() if not g["ended"])
+        return discord.Embed(
+            title="🎁 Розыгрыши", color=discord.Color.gold(),
+            description=f"Идёт: **{active}**, завершённых в памяти: **{len(store) - active}**.\n"
+                        f"Создай новый или выбери существующий в списке.")
+
+    @discord.ui.button(label="Создать розыгрыш", style=discord.ButtonStyle.success, emoji="➕", row=0)
+    async def create(self, interaction: discord.Interaction, button: discord.ui.Button):
+        view = GwDraftView(self.owner, interaction.channel)
+        await interaction.response.edit_message(embed=view.embed(), view=view)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        gid = interaction.data["values"][0]
+        g = gw_store().get(gid)
+        if not g:
+            return await interaction.response.send_message("Розыгрыш не найден.", ephemeral=True)
+        await interaction.response.edit_message(
+            embed=gw_manage_embed(gid, g), view=GwManageView(self.owner, gid))
+
+
+@bot.tree.command(name="giveaway", description="Розыгрыши: создать и управлять")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def giveaway_cmd(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    view = GwMenuView(interaction.user.id)
+    await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
 
 
 @bot.event
