@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import copy
 import io
 import json
@@ -58,6 +59,9 @@ DEFAULT_SETTINGS = {
     "raid_action": "timeout",   # alert = только сообщить, timeout = мут на час, kick, ban
     "raid_minutes": 10,         # сколько минут держится режим рейда после срабатывания
     "struct_auto": True,        # автоматические копии структуры сервера (роли и каналы)
+    "bday_channel": None,       # id канала, куда бот пишет поздравления с днём рождения
+    "bday_hour": 10,            # во сколько часов (по часовому поясу бота) поздравлять
+    "bday_text": "",            # свой текст поздравления; {user} и {age}. Пусто = стандартные
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -1430,6 +1434,7 @@ class Bot(commands.Bot):
         struct_loop.start()
         autoclean_loop.start()
         giveaway_loop.start()
+        birthday_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
             try:
                 await refresh_panels()
@@ -4318,6 +4323,227 @@ async def nm_status(interaction: discord.Interaction):
 
 
 bot.tree.add_command(nickmass)
+
+
+# ---------------- Дни рождения ----------------
+MONTHS_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+              "сентября", "октября", "ноября", "декабря"]
+GREETINGS = [
+    "🎂 {user}, с днём рождения! Желаем крутого лута, лёгких боссов и отличной компании!",
+    "🎉 Сегодня день рождения у {user}! Пусть дропается только лучшее, а рейды проходят с первого раза!",
+    "🥳 {user}, поздравляем с днём рождения! Здоровья, удачи и побольше эпичных побед!",
+    "🎁 С днём рождения, {user}! Пусть всё получается, а мобы не мешают отдыхать!",
+]
+
+
+def bdays():
+    return data.setdefault("birthdays", {})
+
+
+def years_word(n):
+    if 11 <= n % 100 <= 14:
+        return "лет"
+    return {1: "год", 2: "года", 3: "года", 4: "года"}.get(n % 10, "лет")
+
+
+def valid_date(day, month):
+    return 1 <= month <= 12 and 1 <= day <= calendar.monthrange(2000, month)[1]   # 2000 високосный: 29.02 допустим
+
+
+def bday_effective(day, month, year):
+    """Дата дня рождения в указанном году. 29 февраля в невисокосный год переносим на 28-е."""
+    if day == 29 and month == 2 and not calendar.isleap(year):
+        day = 28
+    return datetime(year, month, day).date()
+
+
+def fmt_date(rec, with_year=False):
+    text = f"{rec['d']} {MONTHS_GEN[rec['m'] - 1]}"
+    if with_year and rec.get("y"):
+        text += f" {rec['y']}"
+    return text
+
+
+def bday_text(mention, age):
+    tpl = (cfg("bday_text") or "").strip()
+    if tpl:
+        try:
+            return tpl.format(user=mention, age=age or "")
+        except (KeyError, IndexError, ValueError):
+            pass
+    text = random.choice(GREETINGS).format(user=mention)
+    if age:
+        text += f"\nСегодня тебе исполняется **{age} {years_word(age)}**! 🎈"
+    return text
+
+
+async def run_birthdays():
+    """Поздравляет тех, у кого сегодня день рождения. Возвращает число поздравлений."""
+    cid = cfg("bday_channel")
+    if not cid:
+        return 0
+    channel = bot.get_channel(int(cid))
+    if channel is None:
+        return 0
+    now = now_dt()
+    if now.hour < int(cfg("bday_hour")):
+        return 0
+    today = now.date()
+    sent = 0
+    for uid, rec in list(bdays().items()):
+        if rec.get("last") == today.year:
+            continue
+        if bday_effective(rec["d"], rec["m"], today.year) != today:
+            continue
+        member = channel.guild.get_member(int(uid))
+        if member is None:
+            continue
+        age = today.year - rec["y"] if rec.get("y") else None
+        embed = discord.Embed(title="🎂 С днём рождения!", description=bday_text(member.mention, age),
+                              color=discord.Color.gold())
+        try:
+            await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions(users=True))
+        except discord.HTTPException as e:
+            print("Не удалось поздравить:", e)
+            continue
+        async with lock:
+            rec["last"] = today.year
+            save()
+        sent += 1
+        log(f"🎂 Поздравил(а) {member.mention} с днём рождения")
+        await asyncio.sleep(1)
+    return sent
+
+
+@tasks.loop(minutes=5)
+async def birthday_loop():
+    try:
+        await run_birthdays()
+    except Exception as e:
+        print("Ошибка поздравлений:", e)
+
+
+@birthday_loop.before_loop
+async def before_birthday_loop():
+    await bot.wait_until_ready()
+
+
+bday = app_commands.Group(name="bday", description="Дни рождения", guild_only=True)
+
+
+@bday.command(name="set", description="Указать свой день рождения (год по желанию)")
+@app_commands.rename(day="день", month="месяц", year="год", user="участник")
+@app_commands.describe(day="День (1-31)", month="Месяц (1-12)",
+                       year="Год рождения. Если не указать, возраст не показывается",
+                       user="Только для админов: указать за другого человека")
+async def bday_set(interaction: discord.Interaction,
+                   day: app_commands.Range[int, 1, 31], month: app_commands.Range[int, 1, 12],
+                   year: app_commands.Range[int, 1930, 2100] = None, user: discord.Member = None):
+    target = user or interaction.user
+    if user and user.id != interaction.user.id and not is_admin(interaction.user):
+        return await interaction.response.send_message("Указывать чужой день рождения могут только админы.", ephemeral=True)
+    if not valid_date(day, month):
+        return await interaction.response.send_message("Такой даты не существует.", ephemeral=True)
+    if year and bday_effective(day, month, year if not (day == 29 and month == 2) else 2000) > now_dt().date():
+        return await interaction.response.send_message("Год рождения не может быть в будущем.", ephemeral=True)
+    async with lock:
+        old = bdays().get(str(target.id), {})
+        rec = {"d": day, "m": month}
+        if year:
+            rec["y"] = year
+        if old.get("last"):
+            rec["last"] = old["last"]
+        bdays()[str(target.id)] = rec
+        save()
+    who = "Твой" if target.id == interaction.user.id else f"День рождения {target.mention}:"
+    await interaction.response.send_message(
+        f"🎂 {who} день рождения сохранён: **{fmt_date(rec, True)}**."
+        + ("" if year else " Год не указан, возраст в поздравлении не покажу."),
+        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bday.command(name="remove", description="Удалить день рождения")
+@app_commands.rename(user="участник")
+@app_commands.describe(user="Только для админов: удалить за другого человека")
+async def bday_remove(interaction: discord.Interaction, user: discord.Member = None):
+    target = user or interaction.user
+    if user and user.id != interaction.user.id and not is_admin(interaction.user):
+        return await interaction.response.send_message("Удалять чужой день рождения могут только админы.", ephemeral=True)
+    async with lock:
+        removed = bdays().pop(str(target.id), None)
+        save()
+    await interaction.response.send_message(
+        "Удалено." if removed else "Дня рождения не было сохранено.", ephemeral=True)
+
+
+@bday.command(name="list", description="Ближайшие дни рождения")
+async def bday_list(interaction: discord.Interaction):
+    today = now_dt().date()
+    items = []
+    for uid, rec in bdays().items():
+        if interaction.guild.get_member(int(uid)) is None:
+            continue
+        nxt = bday_effective(rec["d"], rec["m"], today.year)
+        if nxt < today:
+            nxt = bday_effective(rec["d"], rec["m"], today.year + 1)
+        items.append(((nxt - today).days, uid, rec))
+    items.sort(key=lambda t: t[0])
+    lines = []
+    for days, uid, rec in items[:12]:
+        when = "🎂 **сегодня**" if days == 0 else (f"завтра" if days == 1 else f"через {days} дн.")
+        lines.append(f"<@{uid}> · {fmt_date(rec)} · {when}")
+    embed = discord.Embed(title="🎂 Ближайшие дни рождения", color=discord.Color.gold(),
+                          description="\n".join(lines) or "Пока никто не указал день рождения. Используй `/bday set`.")
+    embed.set_footer(text="Свой день рождения: /bday set")
+    await interaction.response.send_message(embed=embed, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
+@bday.command(name="setup", description="Настроить поздравления (админ)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.rename(channel="канал", hour="час", text="текст")
+@app_commands.describe(channel="Куда писать поздравления",
+                       hour="Во сколько часов поздравлять (0-23)",
+                       text="Свой текст: {user} = упоминание, {age} = возраст. Символ - вернёт стандартные")
+async def bday_setup(interaction: discord.Interaction, channel: discord.TextChannel = None,
+                     hour: app_commands.Range[int, 0, 23] = None, text: str = None):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    async with lock:
+        if channel is not None:
+            data["settings"]["bday_channel"] = str(channel.id)
+        if hour is not None:
+            data["settings"]["bday_hour"] = hour
+        if text is not None:
+            data["settings"]["bday_text"] = "" if text.strip() == "-" else text.strip()[:500]
+        save()
+    cid = cfg("bday_channel")
+    warn = ""
+    if cid:
+        ch = interaction.guild.get_channel(int(cid))
+        if ch is None or not (ch.permissions_for(interaction.guild.me).send_messages
+                              and ch.permissions_for(interaction.guild.me).embed_links):
+            warn = "\n⚠️ У бота нет прав писать и встраивать ссылки в этом канале."
+    embed = discord.Embed(title="🎂 Поздравления с днём рождения", color=discord.Color.gold(),
+                          description=(f"Канал: {f'<#{cid}>' if cid else '⚠️ не задан'}\n"
+                                       f"Время: **{int(cfg('bday_hour')):02d}:00** ({cfg('tz')})\n"
+                                       f"Текст: {cfg('bday_text') or 'стандартные (случайные)'}\n"
+                                       f"Записано дней рождения: **{len(bdays())}**{warn}"))
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bday.command(name="test", description="Показать пример поздравления (админ)")
+@app_commands.default_permissions(administrator=True)
+async def bday_test(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    embed = discord.Embed(title="🎂 С днём рождения!", description=bday_text(interaction.user.mention, 25),
+                          color=discord.Color.gold())
+    await interaction.response.send_message("Так будет выглядеть поздравление:", embed=embed, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
+bot.tree.add_command(bday)
 
 
 @bot.event
