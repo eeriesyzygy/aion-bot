@@ -4673,8 +4673,14 @@ async def media_apply_lock(guild):
                 guild.me, send_messages=True, embed_links=True, attach_files=True,
                 reason="Медиа-канал: бот должен писать")
             await channel.set_permissions(
-                creator, send_messages=True, embed_links=True, attach_files=True,
+                creator, view_channel=True, read_message_history=True, add_reactions=True,
+                send_messages=True, embed_links=True, attach_files=True,
                 send_messages_in_threads=True, reason="Медиа-канал: роль Медиа может писать")
+            sub = get_media_role(guild)
+            if sub is not None:
+                await channel.set_permissions(
+                    sub, view_channel=True, read_message_history=True, add_reactions=True,
+                    reason="Медиа-канал: роль Подписка видит канал")
             await channel.set_permissions(
                 guild.default_role, send_messages=False, send_messages_in_threads=False,
                 create_public_threads=False, create_private_threads=False,
@@ -4902,8 +4908,17 @@ async def media_setup(interaction: discord.Interaction, channel: discord.TextCha
             s_["media_role"] = str(role.id)
         if creator is not None:
             s_["media_creator_role"] = str(creator.id)
-        for key, given, name in (("media_role", role, "🔔 Медиа-уведомления"),
-                                 ("media_creator_role", creator, "🎥 Медиа")):
+        OLD_NAMES = {"media_role": ("🔔 Медиа", "🔔 Медиа-уведомления"), "media_creator_role": ("🎥 Медиа",)}
+        for key, given, name in (("media_role", role, "Подписка"),
+                                 ("media_creator_role", creator, "Медиа")):
+            if given is None and s_.get(key):          # роль, созданная ботом раньше со старым названием
+                existing = guild.get_role(int(s_[key]))
+                if existing is not None and existing.name in OLD_NAMES[key]:
+                    try:
+                        await existing.edit(name=name, reason="Переименование роли медиа (бот)")
+                        note += f"\nРоль {existing.mention} переименована в «{name}»."
+                    except discord.HTTPException:
+                        pass
             if given is None and not s_.get(key):
                 try:
                     new = await guild.create_role(name=name, mentionable=False,
