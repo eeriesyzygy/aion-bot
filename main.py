@@ -4958,6 +4958,163 @@ async def media_panel(interaction: discord.Interaction):
 bot.tree.add_command(media)
 
 
+# ---------------- Автосоздание нужных ролей ----------------
+SUGGESTED_CLASSES = "Гладиатор, Храмовник, Убийца, Стрелок, Чародей, Элементалист, Клерик, Чантер"
+
+
+def find_role(guild, name):
+    return discord.utils.find(lambda r: r.name.lower() == name.lower(), guild.roles)
+
+
+def system_roles(guild):
+    """Состояние системных ролей: список (ключ, подпись, роль или None, пояснение)."""
+    rows = []
+    rid = cfg("registrar_role")
+    rows.append(("registrar", "🛡 Регистратор (создаёт сборы)",
+                 guild.get_role(int(rid)) if rid else find_role(guild, REGISTRAR_ROLE), ""))
+    pid = cfg("ping_role")
+    if pid == "off":
+        rows.append(("ping", "🔔 Состав (тегается при сборе)", None, "отключён в настройках"))
+    else:
+        rows.append(("ping", "🔔 Состав (тегается при сборе)",
+                     guild.get_role(int(pid)) if pid else find_role(guild, PING_ROLE), ""))
+    mid, cid = cfg("media_role"), cfg("media_creator_role")
+    rows.append(("media_sub", "📺 Подписка на медиа", guild.get_role(int(mid)) if mid else None, ""))
+    rows.append(("media_creator", "🎥 Медиа (выкладывают ролики)", guild.get_role(int(cid)) if cid else None, ""))
+    return rows
+
+
+def roles_embed(guild):
+    lines = []
+    for _, label, role, note in system_roles(guild):
+        status = role.mention if role else (f"— {note}" if note else "❌ нет")
+        lines.append(f"{label}: {status}")
+    fighters = [guild.get_role(int(r)) for r in data["roles"]]
+    fighters = [r for r in fighters if r]
+    embed = discord.Embed(title="🧩 Роли бота", color=discord.Color.blurple(),
+                          description="\n".join(lines))
+    embed.add_field(name=f"⚔️ Боевые роли ({len(fighters)})",
+                    value=" ".join(r.mention for r in fighters)[:1000] or "пока нет, их можно создать кнопкой ниже",
+                    inline=False)
+    me = guild.me
+    if me and not me.guild_permissions.manage_roles:
+        embed.add_field(name="⚠️ Нет права", value="У бота нет права «Управлять ролями».", inline=False)
+    return embed
+
+
+class ClassRolesModal(discord.ui.Modal):
+    def __init__(self, view):
+        super().__init__(title="Боевые роли")
+        self.view = view
+        self.names = discord.ui.TextInput(
+            label="Названия через запятую или с новой строки", style=discord.TextStyle.paragraph,
+            default=SUGGESTED_CLASSES, max_length=1500)
+        self.add_item(self.names)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        names = []
+        for n in re.split(r"[,\n;]+", self.names.value):
+            n = n.strip()[:100]
+            if n and n.lower() not in [x.lower() for x in names]:
+                names.append(n)
+        if not names:
+            return await interaction.response.send_message("Названий нет.", ephemeral=True)
+        if len(names) > 25:
+            return await interaction.response.send_message("Не больше 25 ролей за раз.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        created, existed, failed = [], [], []
+        for n in names:
+            role = find_role(guild, n)
+            if role is None:
+                try:
+                    role = await guild.create_role(name=n, reason="Боевая роль (бот)")
+                    created.append(role)
+                except discord.HTTPException:
+                    failed.append(n)
+                    continue
+                await asyncio.sleep(0.5)
+            else:
+                existed.append(role)
+            async with lock:
+                if str(role.id) not in data["roles"]:
+                    data["roles"].append(str(role.id))
+                    save()
+        text = f"✅ Создано: {len(created)}, уже были и подключены: {len(existed)}"
+        if failed:
+            text += f", не удалось: {len(failed)} ({', '.join(failed)}). Нужно право «Управлять ролями»"
+        text += ".\nТеперь эти роли можно использовать в составе сбора."
+        log(f"⚔️ {interaction.user.mention} создал(а)/подключил(а) боевые роли: {', '.join(names)}")
+        await interaction.followup.send(text[:1900], ephemeral=True)
+        try:
+            await interaction.edit_original_response(embed=roles_embed(guild), view=RolesSetupView(self.view.owner, guild))
+        except discord.HTTPException:
+            pass
+
+
+class RolesSetupView(OwnerView):
+    def __init__(self, owner, guild):
+        super().__init__(owner)
+        missing = [k for k, _, r, note in system_roles(guild) if r is None and not note]
+        self.create_btn.label = f"Создать недостающие ({len(missing)})" if missing else "Все системные роли есть"
+        self.create_btn.disabled = not missing
+
+    @discord.ui.button(label="Создать недостающие", style=discord.ButtonStyle.success, emoji="🧩", row=0)
+    async def create_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        guild = interaction.guild
+        made, failed = [], []
+        specs = {"registrar": (REGISTRAR_ROLE, "registrar_role", False),
+                 "ping": (PING_ROLE, "ping_role", True),
+                 "media_sub": ("🔔 Медиа-уведомления", "media_role", False),
+                 "media_creator": ("🎥 Медиа", "media_creator_role", False)}
+        await interaction.response.defer()
+        for key, _, role, note in system_roles(guild):
+            if role is not None or note:
+                continue
+            name, setting, mentionable = specs[key]
+            try:
+                role = find_role(guild, name) or await guild.create_role(
+                    name=name, mentionable=mentionable, reason="Системная роль бота")
+                async with lock:
+                    data["settings"][setting] = str(role.id)
+                    save()
+                made.append(role.mention)
+            except discord.HTTPException:
+                failed.append(name)
+            await asyncio.sleep(0.5)
+        if made:
+            log(f"🧩 {interaction.user.mention} создал(а) роли: {', '.join(made)}")
+        view = RolesSetupView(self.owner, guild)
+        await interaction.edit_original_response(embed=roles_embed(guild), view=view)
+        text = ("✅ Создано: " + ", ".join(made)) if made else ""
+        if failed:
+            text += f"\n⚠️ Не удалось создать: {', '.join(failed)}. Выдай боту «Управлять ролями»."
+        if made and cfg("media_channel"):
+            text += "\nЧтобы закрыть медиа-канал для остальных, выполни `/media setup`."
+        if text:
+            await interaction.followup.send(text, ephemeral=True)
+
+    @discord.ui.button(label="Создать боевые роли", style=discord.ButtonStyle.primary, emoji="⚔️", row=0)
+    async def class_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(ClassRolesModal(self))
+
+    @discord.ui.button(label="Обновить", style=discord.ButtonStyle.secondary, emoji="🔄", row=0)
+    async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=roles_embed(interaction.guild),
+                                                view=RolesSetupView(self.owner, interaction.guild))
+
+
+@bot.tree.command(name="roles_setup", description="Создать роли, нужные боту (регистратор, состав, медиа, боевые)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def roles_setup(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=roles_embed(interaction.guild), view=RolesSetupView(interaction.user.id, interaction.guild),
+        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_ready():
     print(f"Бот запущен как {bot.user}")
