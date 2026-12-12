@@ -62,6 +62,9 @@ DEFAULT_SETTINGS = {
     "bday_channel": None,       # id канала, куда бот пишет поздравления с днём рождения
     "bday_hour": 10,            # во сколько часов (по часовому поясу бота) поздравлять
     "bday_text": "",            # свой текст поздравления; {user} и {age}. Пусто = стандартные
+    "media_channel": None,      # id канала для роликов и стримов
+    "media_role": None,         # id роли, которую тегают при новом ролике (её берут по кнопке)
+    "media_cooldown": 10,       # минут между публикациями одного человека
 }
 
 # Стартовый список. Дальше боссов можно добавлять и менять командами /boss_add и /boss_rename
@@ -1423,6 +1426,8 @@ class Bot(commands.Bot):
         self.add_view(DismissView())
         self.add_view(GiveawayView())
         self.add_view(GwReviewView())
+        self.add_view(MediaPanelView())
+        self.add_view(MediaPostView())
         try:
             synced = await self.tree.sync()
             print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
@@ -4544,6 +4549,205 @@ async def bday_test(interaction: discord.Interaction):
 
 
 bot.tree.add_command(bday)
+
+
+# ---------------- Медиа: ролики и стримы с подпиской ----------------
+MEDIA_PLATFORMS = [
+    (("youtube.com", "youtu.be"), "▶️ YouTube"), (("twitch.tv",), "🟣 Twitch"),
+    (("tiktok.com",), "🎵 TikTok"), (("kick.com",), "🟢 Kick"),
+    (("vk.com", "vkvideo.ru", "vk.ru"), "🔵 VK"), (("rutube.ru",), "📺 Rutube"),
+    (("t.me",), "✈️ Telegram"), (("x.com", "twitter.com"), "🐦 X"),
+    (("instagram.com",), "📷 Instagram"),
+]
+MEDIA_POSTS_KEEP = 300
+_media_last = {}    # user_id -> время последней публикации
+
+
+def media_platform(url):
+    m = re.match(r"https?://([^/\s]+)", url, re.I)
+    host = (m.group(1).lower() if m else "")
+    host = host[4:] if host.startswith("www.") else host
+    for domains, label in MEDIA_PLATFORMS:
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return label
+    return "🎬 Ролик"
+
+
+def get_media_role(guild):
+    rid = cfg("media_role")
+    return guild.get_role(int(rid)) if rid else None
+
+
+class MediaPanelView(discord.ui.View):
+    """Кнопки подписки на уведомления о новых роликах."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _toggle(self, interaction, subscribe):
+        role = get_media_role(interaction.guild)
+        if role is None:
+            return await interaction.response.send_message(
+                "Роль для уведомлений не настроена, сообщи администрации.", ephemeral=True)
+        has = role in interaction.user.roles
+        if subscribe == has:
+            return await interaction.response.send_message(
+                "Ты уже подписан(а) 🔔" if has else "Ты и так не подписан(а) 🔕", ephemeral=True)
+        try:
+            if subscribe:
+                await interaction.user.add_roles(role, reason="Подписка на медиа")
+            else:
+                await interaction.user.remove_roles(role, reason="Отписка от медиа")
+        except discord.Forbidden:
+            return await interaction.response.send_message(
+                "У бота нет права выдавать эту роль. Сообщи администрации.", ephemeral=True)
+        await interaction.response.send_message(
+            "🔔 Готово! Теперь тебя будут тегать при новых роликах и стримах." if subscribe
+            else "🔕 Готово. Тегать тебя больше не будут.", ephemeral=True)
+
+    @discord.ui.button(label="Получать уведомления", style=discord.ButtonStyle.success, emoji="🔔",
+                       custom_id="media:sub")
+    async def sub(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._toggle(interaction, True)
+
+    @discord.ui.button(label="Не получать", style=discord.ButtonStyle.secondary, emoji="🔕",
+                       custom_id="media:unsub")
+    async def unsub(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._toggle(interaction, False)
+
+
+class MediaPostView(discord.ui.View):
+    """Под публикацией: автор и админы могут её удалить."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Удалить", style=discord.ButtonStyle.secondary, emoji="🗑", custom_id="media:del")
+    async def delete(self, interaction: discord.Interaction, button: discord.ui.Button):
+        author = data.setdefault("media_posts", {}).get(str(interaction.message.id))
+        if interaction.user.id != author and not is_admin(interaction.user):
+            return await interaction.response.send_message(
+                "Удалить может только автор или администратор.", ephemeral=True)
+        await interaction.response.defer()
+        async with lock:
+            data["media_posts"].pop(str(interaction.message.id), None)
+            save()
+        try:
+            await interaction.message.delete()
+        except discord.HTTPException:
+            pass
+
+
+media = app_commands.Group(name="media", description="Ролики и стримы с уведомлениями", guild_only=True)
+
+
+@media.command(name="post", description="Выложить ролик или стрим и позвать подписавшихся")
+@app_commands.rename(link="ссылка", comment="описание")
+@app_commands.describe(link="Ссылка на ролик или стрим (YouTube, Twitch и др.)",
+                       comment="Пара слов о ролике (необязательно)")
+async def media_post(interaction: discord.Interaction, link: str, comment: app_commands.Range[str, 0, 300] = ""):
+    cid = cfg("media_channel")
+    if not cid:
+        return await interaction.response.send_message(
+            "Медиа-канал ещё не настроен. Администратору нужен `/media setup`.", ephemeral=True)
+    channel = interaction.guild.get_channel(int(cid))
+    if channel is None:
+        return await interaction.response.send_message("Медиа-канал не найден.", ephemeral=True)
+    if interaction.channel_id != channel.id:
+        return await interaction.response.send_message(
+            f"Выкладывай ролики в {channel.mention}: команду нужно вызвать там.", ephemeral=True)
+    link = link.strip()
+    if not re.fullmatch(r"https?://\S+", link):
+        return await interaction.response.send_message(
+            "Нужна ссылка, начинающаяся с `http://` или `https://`.", ephemeral=True)
+    wait = cfg("media_cooldown") * 60 - (time.time() - _media_last.get(interaction.user.id, 0))
+    if wait > 0 and not is_admin(interaction.user):
+        return await interaction.response.send_message(
+            f"Подожди ещё {int(wait // 60) + 1} мин. перед следующей публикацией.", ephemeral=True)
+
+    role = get_media_role(interaction.guild)
+    label = media_platform(link)
+    lines = []
+    if role:
+        lines.append(role.mention)
+    lines.append(f"{label} · {interaction.user.mention} выложил(а) новое:")
+    if comment.strip():
+        lines.append(f"💬 {comment.strip()}")
+    lines.append(link)
+    allowed = discord.AllowedMentions(roles=[role] if role else False, users=False, everyone=False)
+    await interaction.response.send_message(
+        "\n".join(lines), allowed_mentions=allowed, view=MediaPostView())
+    msg = await interaction.original_response()
+    _media_last[interaction.user.id] = time.time()
+    async with lock:
+        posts = data.setdefault("media_posts", {})
+        posts[str(msg.id)] = interaction.user.id
+        while len(posts) > MEDIA_POSTS_KEEP:
+            posts.pop(next(iter(posts)))
+        save()
+    log(f"🎬 {interaction.user.mention} выложил(а) ролик: {link}")
+
+
+@media.command(name="setup", description="Настроить медиа-канал и роль уведомлений (админ)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.rename(channel="канал", role="роль", cooldown="пауза_мин")
+@app_commands.describe(channel="Канал для роликов", role="Роль для уведомлений (если не указать, бот создаст)",
+                       cooldown="Пауза между публикациями одного человека, минут (0-1440)")
+async def media_setup(interaction: discord.Interaction, channel: discord.TextChannel = None,
+                      role: discord.Role = None, cooldown: app_commands.Range[int, 0, 1440] = None):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    note = ""
+    async with lock:
+        if channel is not None:
+            data["settings"]["media_channel"] = str(channel.id)
+        if cooldown is not None:
+            data["settings"]["media_cooldown"] = cooldown
+        if role is not None:
+            data["settings"]["media_role"] = str(role.id)
+        elif not cfg("media_role"):
+            try:
+                new = await interaction.guild.create_role(
+                    name="🔔 Медиа", mentionable=False, reason="Роль уведомлений о роликах (бот)")
+                data["settings"]["media_role"] = str(new.id)
+                note = f"\nСоздана роль {new.mention}."
+            except discord.HTTPException:
+                note = "\n⚠️ Не удалось создать роль: выдай боту «Управлять ролями» или укажи готовую роль."
+        save()
+    cid, rid = cfg("media_channel"), cfg("media_role")
+    warn = ""
+    r = interaction.guild.get_role(int(rid)) if rid else None
+    if r and r >= interaction.guild.me.top_role:
+        warn = "\n⚠️ Роль бота стоит ниже этой роли, выдавать её бот не сможет. Подними роль бота."
+    embed = discord.Embed(
+        title="🎬 Медиа", color=discord.Color.blurple(),
+        description=(f"Канал: {f'<#{cid}>' if cid else '⚠️ не задан'}\n"
+                     f"Роль уведомлений: {r.mention if r else '⚠️ не задана'}\n"
+                     f"Пауза между публикациями: **{cfg('media_cooldown')} мин.**{note}{warn}\n\n"
+                     f"Дальше: `/media panel` отправляет сообщение с кнопкой подписки."))
+    await interaction.response.send_message(embed=embed, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
+@media.command(name="panel", description="Отправить сообщение с кнопкой подписки (админ)")
+@app_commands.default_permissions(administrator=True)
+async def media_panel(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    if get_media_role(interaction.guild) is None:
+        return await interaction.response.send_message("Сначала настрой роль: `/media setup`.", ephemeral=True)
+    cid = cfg("media_channel")
+    embed = discord.Embed(
+        title="🎬 Уведомления о роликах и стримах", color=discord.Color.blurple(),
+        description=("Нажми **🔔 Получать уведомления**, и тебя будут тегать, когда кто-то выложит "
+                     "новый ролик или стрим" + (f" в <#{cid}>" if cid else "") + ".\n"
+                     "Не интересно? Нажми **🔕 Не получать**, и тегать тебя не будут.\n"
+                     "Выложить своё: команда `/media post`."))
+    await interaction.channel.send(embed=embed, view=MediaPanelView())
+    await interaction.response.send_message("Панель отправлена ✅", ephemeral=True)
+
+
+bot.tree.add_command(media)
 
 
 @bot.event
