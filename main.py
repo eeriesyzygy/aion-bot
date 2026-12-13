@@ -18,6 +18,8 @@ from discord.ext import commands, tasks
 # Многое из этого теперь меняется командой /settings, а здесь лежат значения по умолчанию.
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
+MEMBERS_FILE = "members_log.json"     # реестр участников: имена и ники, в том числе тех, кто вышел
+MEMBERS_KEEP_DAYS = 730         # сколько хранить запись о вышедшем (2 года)
 AUDIT_FILE = "audit_log.json"       # архив действий (ники, роли, важные события сервера)
 AUDIT_MAX = 5000                # сколько записей хранить
 AUDIT_DAYS = 90                 # и не дольше скольки дней
@@ -212,6 +214,138 @@ def class_role_ids(member):
 _bg_tasks = set()
 
 
+# ---------------- Реестр участников (имена и ники, в том числе вышедших) ----------------
+_members = {}           # id -> запись
+_members_dirty = False
+
+
+def load_members():
+    global _members
+    if os.path.exists(MEMBERS_FILE):
+        try:
+            with open(MEMBERS_FILE, encoding="utf-8") as f:
+                _members = json.load(f)
+        except Exception as e:
+            print("Не удалось прочитать реестр участников:", e)
+            _members = {}
+
+
+def flush_members():
+    global _members_dirty
+    if not _members_dirty:
+        return
+    tmp = MEMBERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_members, f, ensure_ascii=False)
+    os.replace(tmp, MEMBERS_FILE)
+    _members_dirty = False
+
+
+def _hist_add(rec, kind, value, now):
+    """Дописывает имя в историю, если оно новое для этого типа. True, если что-то изменилось."""
+    if not value:
+        return False
+    last = next((h for h in reversed(rec["hist"]) if h["k"] == kind), None)
+    if last and last["v"] == value:
+        return False
+    rec["hist"].append({"t": now, "k": kind, "v": value})
+    if len(rec["hist"]) > 30:
+        del rec["hist"][3]      # первые записи (первоначальные имена) не трогаем
+    return True
+
+
+def members_touch(member, joined=False, skip_nick=False):
+    """Обновляет запись об участнике. Вызывается при заходе, смене имени и при старте бота."""
+    global _members_dirty
+    if member.bot:
+        return
+    now = int(time.time())
+    key = str(member.id)
+    rec = _members.get(key)
+    changed = False
+    if rec is None:
+        rec = {"first": now, "hist": [], "left": None, "joined": None}
+        _members[key] = rec
+        changed = True
+    for field, val in (("un", member.name), ("gn", getattr(member, "global_name", None))):
+        if rec.get(field) != val:
+            rec[field] = val
+            changed = True
+    if not skip_nick:
+        if rec.get("nick") != member.nick:
+            rec["nick"] = member.nick
+            changed = True
+        changed |= _hist_add(rec, "nick", member.nick, now)
+    changed |= _hist_add(rec, "gn", getattr(member, "global_name", None), now)
+    changed |= _hist_add(rec, "un", member.name, now)
+    joined_ts = int(member.joined_at.timestamp()) if member.joined_at else now
+    if joined or rec.get("joined") is None:
+        if rec.get("joined") != joined_ts or rec.get("left"):
+            rec["joined"], rec["left"], rec["lx"] = joined_ts, None, False
+            changed = True
+    elif rec.get("left"):
+        rec["left"], rec["lx"] = None, False
+        changed = True
+    if changed:
+        _members_dirty = True
+
+
+def members_left(member):
+    global _members_dirty
+    rec = _members.get(str(member.id))
+    if rec is None:
+        members_touch(member)
+        rec = _members.get(str(member.id))
+        if rec is None:
+            return
+    rec["left"], rec["lx"] = int(time.time()), False
+    _members_dirty = True
+
+
+def members_sync():
+    """При старте: записывает всех текущих участников и помечает тех, кто вышел, пока бот был выключен."""
+    global _members_dirty
+    now = int(time.time())
+    for g in bot.guilds:
+        if not g.chunked:
+            continue
+        present = set()
+        for m in g.members:
+            members_touch(m)
+            present.add(str(m.id))
+        for uid, rec in _members.items():
+            if uid not in present and not rec.get("left"):
+                rec["left"], rec["lx"] = now, True      # точное время неизвестно
+                _members_dirty = True
+    cutoff = now - MEMBERS_KEEP_DAYS * 86400
+    for uid in [u for u, r in _members.items() if r.get("left") and r["left"] < cutoff]:
+        del _members[uid]
+        _members_dirty = True
+
+
+def member_names(rec):
+    """Все известные имена участника (для поиска)."""
+    names = {rec.get("un"), rec.get("gn"), rec.get("nick")}
+    names |= {h["v"] for h in rec["hist"]}
+    return [n for n in names if n]
+
+
+def members_find(query):
+    q = query.strip().lower().lstrip("@")
+    if not q:
+        return []
+    found = []
+    for uid, rec in _members.items():
+        if q == uid or any(q in n.lower() for n in member_names(rec)):
+            found.append((uid, rec))
+    found.sort(key=lambda t: (t[1].get("left") is not None, -(t[1].get("left") or t[1].get("joined") or 0)))
+    return found
+
+
+def member_label(rec):
+    return rec.get("nick") or rec.get("gn") or rec.get("un") or "?"
+
+
 AUDIT_KINDS = {
     "nick": ("🏷", "Ники"), "roles": ("🛡", "Роли участников"), "role_def": ("🎭", "Настройки ролей"),
     "channel": ("📁", "Каналы"), "mod": ("🔨", "Модерация"), "join": ("🚪", "Заходы и выходы"),
@@ -255,6 +389,8 @@ def _audit_names(ids):
         if user is not None:
             names.append(getattr(user, "display_name", None) or user.name)
             names.append(user.name)
+        elif str(uid) in _members:
+            names += member_names(_members[str(uid)])
     return " ".join(names)
 
 
@@ -1504,6 +1640,7 @@ class Bot(commands.Bot):
     async def setup_hook(self):
         old_ver = load()
         load_audit()
+        load_members()
         panel_view = PanelView()
         if panel_view.children:
             self.add_view(panel_view)
@@ -2209,6 +2346,10 @@ async def autonormalize(member):
 @bot.event
 async def on_member_join(member: discord.Member):
     try:
+        members_touch(member, joined=True)
+    except Exception as e:
+        print("Ошибка реестра участников:", e)
+    try:
         if not member.bot:
             audit_add("join", f"Зашёл(ла) <@{member.id}> ({member.name}), аккаунт создан <t:{int(member.created_at.timestamp())}:R>")
     except Exception as e:
@@ -2223,6 +2364,11 @@ async def on_member_join(member: discord.Member):
 @bot.event
 async def on_member_remove(member: discord.Member):
     try:
+        members_touch(member)       # последние известные имена
+        members_left(member)
+    except Exception as e:
+        print("Ошибка реестра участников:", e)
+    try:
         if not member.bot:
             audit_add("join", f"Вышел(ла) <@{member.id}> ({member.name}, ник: {member.nick or '—'})")
     except Exception as e:
@@ -2231,8 +2377,26 @@ async def on_member_remove(member: discord.Member):
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
+    try:
+        snap = data.get("nick_snapshot")
+        joke = bool(snap and after.nick and snap.get("text") and snap["text"] in after.nick)
+        members_touch(after, skip_nick=_nick_busy or joke)     # шутки массовой смены ников в историю не пишем
+    except Exception as e:
+        print("Ошибка реестра участников:", e)
     if before.nick != after.nick:
         await autonormalize(after)
+
+
+@bot.event
+async def on_user_update(before: discord.User, after: discord.User):
+    try:
+        for g in bot.guilds:
+            m = g.get_member(after.id)
+            if m:
+                members_touch(m)
+                break
+    except Exception as e:
+        print("Ошибка реестра участников:", e)
 
 
 # ---------------- Настройки ----------------
@@ -5185,6 +5349,7 @@ def audit_from_entry(entry):
 async def audit_flush_loop():
     try:
         flush_audit()
+        flush_members()
     except Exception as e:
         print("Не удалось сохранить архив действий:", e)
 
@@ -5202,6 +5367,20 @@ class AuditSearchModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         v = AuditView(self.view.owner, self.view.kind, self.q.value.strip(), self.view.user_id)
         await interaction.response.edit_message(embed=v.embed(), view=v)
+
+
+class FindModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Найти участника")
+        self.q = discord.ui.TextInput(label="Ник, имя, логин или ID", max_length=60)
+        self.add_item(self.q)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        results = members_find(self.q.value)
+        await interaction.response.send_message(
+            embed=find_embed(interaction.guild, self.q.value, results),
+            view=FindView(interaction.user.id, interaction.guild, results), ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
 
 
 class AuditView(OwnerView):
@@ -5277,6 +5456,10 @@ class AuditView(OwnerView):
         v = AuditView(self.owner)
         await interaction.response.edit_message(embed=v.embed(), view=v)
 
+    @discord.ui.button(label="Найти участника", emoji="👤", style=discord.ButtonStyle.primary, row=3)
+    async def find_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(FindModal())
+
     @discord.ui.button(label="Дублировать в канал: выкл", style=discord.ButtonStyle.secondary, row=3)
     async def chan_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         async with lock:
@@ -5298,9 +5481,89 @@ async def audit_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
 
 
+# ---------------- Поиск участника ----------------
+def member_card(guild, uid, rec):
+    now_in = guild.get_member(int(uid)) is not None
+    if now_in:
+        status = "🟢 на сервере"
+    elif rec.get("left"):
+        status = f"🔴 вышел(ла) <t:{rec['left']}:R>" + (" (точная дата неизвестна)" if rec.get("lx") else "")
+    else:
+        status = "🔴 не на сервере"
+    embed = discord.Embed(title=f"👤 {member_label(rec)}", color=discord.Color.green() if now_in else discord.Color.red(),
+                          description=f"<@{uid}> · ID `{uid}`\n{status}")
+    embed.add_field(name="Имя пользователя", value=rec.get("un") or "—", inline=True)
+    embed.add_field(name="Отображаемое имя", value=rec.get("gn") or "—", inline=True)
+    embed.add_field(name="Ник на сервере", value=rec.get("nick") or "—", inline=True)
+    if rec.get("joined"):
+        embed.add_field(name="Зашёл(ла)", value=f"<t:{rec['joined']}:f>", inline=True)
+    embed.add_field(name="Впервые замечен(а)", value=f"<t:{rec['first']}:f>", inline=True)
+    labels = {"nick": "ник", "gn": "имя", "un": "логин"}
+    hist = [f"<t:{h['t']}:d> {labels[h['k']]}: {h['v']}" for h in rec["hist"]][-12:]
+    embed.add_field(name="История имён", value="\n".join(hist)[:1000] or "—", inline=False)
+    n = sum(1 for e in _audit if int(uid) in e["i"])
+    if n:
+        embed.add_field(name="Записей в архиве действий", value=str(n), inline=True)
+    return embed
+
+
+class FindView(OwnerView):
+    def __init__(self, owner, guild, results):
+        super().__init__(owner)
+        self.guild, self.results = guild, results[:25]
+        if self.results:
+            opts = []
+            for uid, rec in self.results:
+                state = "на сервере" if guild.get_member(int(uid)) else "вышел(ла)"
+                opts.append(discord.SelectOption(label=member_label(rec)[:100], value=uid,
+                                                 description=f"{rec.get('un') or '?'} · {state}"[:100]))
+            sel = discord.ui.Select(placeholder="Показать подробности…", options=opts)
+            sel.callback = self.on_pick
+            self.add_item(sel)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        uid = interaction.data["values"][0]
+        await interaction.response.send_message(
+            embed=member_card(self.guild, uid, _members[uid]), ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none())
+
+
+def find_embed(guild, query, results):
+    lines = []
+    for uid, rec in results[:15]:
+        if guild.get_member(int(uid)):
+            state = "🟢 на сервере"
+        else:
+            state = "🔴 вышел(ла)" + (f" <t:{rec['left']}:R>" if rec.get("left") else "")
+        lines.append(f"**{member_label(rec)}** · {rec.get('un') or '?'} · <@{uid}> · {state}")
+    desc = "\n".join(lines) or "Никого не нашёл. Реестр знает только тех, кто был на сервере после запуска бота."
+    embed = discord.Embed(title=f"🔎 Поиск: «{query}»", description=desc, color=discord.Color.blurple())
+    embed.set_footer(text=f"В реестре {len(_members)} участников · найдено {len(results)}")
+    return embed
+
+
+@bot.tree.command(name="find", description="Найти участника по нику, имени или ID, в том числе вышедшего")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.rename(query="запрос")
+@app_commands.describe(query="Ник, имя, логин или ID (часть слова подойдёт)")
+async def find_cmd(interaction: discord.Interaction, query: str):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    results = members_find(query)
+    await interaction.response.send_message(
+        embed=find_embed(interaction.guild, query, results), view=FindView(interaction.user.id, interaction.guild, results),
+        ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.event
 async def on_ready():
     print(f"Бот запущен как {bot.user}")
+    try:
+        members_sync()
+        print(f"Реестр участников: {len(_members)} записей")
+    except Exception as e:
+        print("Ошибка реестра участников:", e)
 
 
 try:

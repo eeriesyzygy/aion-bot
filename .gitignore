@@ -4,3 +4,5 @@ __pycache__/
 structure_backup.json
 audit_log.json
 audit_log.json.tmp
+members_log.json
+members_log.json.tmp
