@@ -33,6 +33,7 @@ MAX_SUBS = 10                   # максимум мест в замене
 MAX_TYPES = 5                   # максимум категорий в панели (ограничение Discord)
 MAX_PER_TYPE = 25               # максимум боссов в одной категории (ограничение Discord)
 REGISTRAR_ROLE = "Регистратор"  # название роли регистратора по умолчанию
+OFFICER_ROLE = "Офицер"  # название роли офицера по умолчанию
 PING_ROLE = "Состав"            # название роли для пинга по умолчанию
 ANY = "any"                     # служебный ключ для слота «Любой»
 LOW_ROLE_SHARE = 0.5            # роль считается «малочисленной», если людей меньше этой доли от среднего
@@ -46,6 +47,7 @@ MAX_NICK = 32                   # максимальная длина ника �
 
 DEFAULT_SETTINGS = {
     "registrar_role": None,     # id роли; None = искать по названию REGISTRAR_ROLE
+    "officer_role": None,       # id роли; None = искать по названию OFFICER_ROLE
     "ping_role": None,          # id роли; None = по названию PING_ROLE; "off" = не пинговать
     "tz": "Europe/Moscow",      # часовой пояс, в котором вводится время
     "reminders": [15, 0],       # за сколько минут до начала напоминать (0 = в момент начала)
@@ -194,6 +196,16 @@ def is_registrar(member):
     if rid:
         return any(str(r.id) == rid for r in member.roles)
     return any(r.name == REGISTRAR_ROLE for r in member.roles)
+
+
+def is_officer(member):
+    """Админ или офицер: доступ к части админских команд (/find, /audit). Роль регистратора сюда не входит."""
+    if is_admin(member):
+        return True
+    rid = cfg("officer_role")
+    if rid:
+        return any(str(r.id) == rid for r in member.roles)
+    return any(r.name == OFFICER_ROLE for r in member.roles)
 
 
 def get_ping_role(guild):
@@ -2407,6 +2419,11 @@ def settings_embed(guild):
         registrar = role.mention if role else "роль удалена, выбери заново"
     else:
         registrar = f"по названию «{REGISTRAR_ROLE}»"
+    if s.get("officer_role"):
+        role = guild.get_role(int(s["officer_role"]))
+        officer = role.mention if role else "роль удалена, выбери заново"
+    else:
+        officer = f"по названию «{OFFICER_ROLE}»"
     if s["ping_role"] == "off":
         ping = "не пинговать"
     elif s["ping_role"]:
@@ -2421,6 +2438,7 @@ def settings_embed(guild):
 
     embed = discord.Embed(title="⚙️ Настройки бота", color=discord.Color.blurple())
     embed.add_field(name="Роль регистратора", value=registrar, inline=True)
+    embed.add_field(name="Роль офицера (/find, /audit)", value=officer, inline=True)
     embed.add_field(name="Роль для пинга сборов", value=ping, inline=True)
     embed.add_field(name="Канал журнала", value=channel, inline=True)
     embed.add_field(name="Часовой пояс", value=f"{s['tz']} (сейчас {now_dt().strftime('%H:%M')})", inline=True)
@@ -2512,7 +2530,9 @@ class SettingsView(discord.ui.View):
         chan = discord.ui.ChannelSelect(
             placeholder="Канал для журнала действий", channel_types=[discord.ChannelType.text], row=2)
         chan.callback = self.on_channel
-        for item in (reg, ping, chan):
+        off = discord.ui.RoleSelect(placeholder="Роль офицера (доступ к /find и /audit)", row=4)
+        off.callback = self.on_officer
+        for item in (reg, ping, chan, off):
             self.add_item(item)
 
         buttons = (
@@ -2536,6 +2556,14 @@ class SettingsView(discord.ui.View):
             data["settings"]["registrar_role"] = rid
             save()
         log(f"⚙️ {interaction.user.mention} назначил(а) регистратором <@&{rid}>")
+        await self.refresh(interaction)
+
+    async def on_officer(self, interaction: discord.Interaction):
+        rid = interaction.data["values"][0]
+        async with lock:
+            data["settings"]["officer_role"] = rid
+            save()
+        log(f"⚙️ {interaction.user.mention} назначил(а) роль офицера <@&{rid}>")
         await self.refresh(interaction)
 
     async def on_ping(self, interaction: discord.Interaction):
@@ -2574,6 +2602,7 @@ class SettingsView(discord.ui.View):
     async def on_reset_roles(self, interaction: discord.Interaction):
         async with lock:
             data["settings"]["registrar_role"] = None
+            data["settings"]["officer_role"] = None
             data["settings"]["ping_role"] = None
             save()
         log(f"⚙️ {interaction.user.mention} сбросил(а) роли регистратора и пинга на названия по умолчанию")
@@ -5462,6 +5491,8 @@ class AuditView(OwnerView):
 
     @discord.ui.button(label="Дублировать в канал: выкл", style=discord.ButtonStyle.secondary, row=3)
     async def chan_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Это может менять только администратор.", ephemeral=True)
         async with lock:
             data["settings"]["audit_to_channel"] = not cfg("audit_to_channel")
             save()
@@ -5475,7 +5506,7 @@ class AuditView(OwnerView):
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def audit_cmd(interaction: discord.Interaction):
-    if not is_admin(interaction.user):
+    if not is_officer(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     view = AuditView(interaction.user.id)
     await interaction.response.send_message(embed=view.embed(), view=view, ephemeral=True)
@@ -5548,7 +5579,7 @@ def find_embed(guild, query, results):
 @app_commands.rename(query="запрос")
 @app_commands.describe(query="Ник, имя, логин или ID (часть слова подойдёт)")
 async def find_cmd(interaction: discord.Interaction, query: str):
-    if not is_admin(interaction.user):
+    if not is_officer(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     results = members_find(query)
     await interaction.response.send_message(
