@@ -5587,6 +5587,167 @@ async def find_cmd(interaction: discord.Interaction, query: str):
         ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 
+# ---------------- Набор эмодзи ----------------
+EMOJI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji")
+_emoji_busy = False
+
+
+def emoji_files():
+    """Имя эмодзи -> путь к картинке из папки emoji/."""
+    out = {}
+    if os.path.isdir(EMOJI_DIR):
+        for f in sorted(os.listdir(EMOJI_DIR)):
+            if f.lower().endswith((".png", ".gif", ".jpg", ".jpeg")):
+                out[os.path.splitext(f)[0]] = os.path.join(EMOJI_DIR, f)
+    return out
+
+
+def emoji_status(guild):
+    files = emoji_files()
+    have = {e.name for e in guild.emojis}
+    new = [n for n in files if n not in have]
+    static_used = sum(1 for e in guild.emojis if not e.animated)
+    free = max(0, guild.emoji_limit - static_used)
+    return files, new, free
+
+
+def emoji_embed(guild):
+    files, new, free = emoji_status(guild)
+    e = discord.Embed(title="😊 Набор эмодзи", color=discord.Color.pink())
+    e.description = (
+        f"В наборе: **{len(files)}**. Уже на сервере: **{len(files) - len(new)}**. "
+        f"Осталось загрузить: **{len(new)}**.\n"
+        f"Свободных мест под обычные эмодзи: **{free}** из {guild.emoji_limit}.")
+    if new and free < len(new):
+        e.add_field(name="⚠️ Не хватит мест",
+                    value=f"Загрузятся первые {free}. Освободи места или подними уровень буста.", inline=False)
+    e.set_footer(text="Использовать: :имя:, например :cute_happy:. Нужно право бота «Управлять эмодзи и стикерами».")
+    return e
+
+
+class EmojiView(OwnerView):
+    def __init__(self, owner, guild):
+        super().__init__(owner)
+        self.guild = guild
+        files, new, free = emoji_status(guild)
+        self.load_btn.disabled = not new or free == 0 or _emoji_busy
+        self.load_btn.label = f"Загрузить недостающие ({min(len(new), free)})"
+        self.del_btn.disabled = len(files) == len(new) or _emoji_busy
+
+    @discord.ui.button(label="Загрузить", style=discord.ButtonStyle.success, emoji="⬆️", row=0)
+    async def load_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        global _emoji_busy
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        if _emoji_busy:
+            return await interaction.response.send_message("Загрузка уже идёт.", ephemeral=True)
+        files, new, free = emoji_status(self.guild)
+        todo = new[:free]
+        if not todo:
+            return await interaction.response.send_message("Нечего загружать.", ephemeral=True)
+        _emoji_busy = True
+        await interaction.response.edit_message(
+            embed=discord.Embed(title="⏳ Загружаю эмодзи", description=f"0 / {len(todo)}", color=discord.Color.pink()),
+            view=None)
+        ok, fail, reason = 0, 0, None
+        try:
+            for i, name in enumerate(todo, 1):
+                try:
+                    with open(files[name], "rb") as f:
+                        img = f.read()
+                    await self.guild.create_custom_emoji(name=name, image=img, reason=f"Набор эмодзи: {interaction.user}")
+                    ok += 1
+                except discord.Forbidden:
+                    reason = "У бота нет права «Управлять эмодзи и стикерами» (или роль бота слишком низко)."
+                    break
+                except discord.HTTPException as e:
+                    if getattr(e, "code", 0) == 30008:
+                        reason = "Закончились места под эмодзи."
+                        break
+                    fail += 1
+                    print(f"[emoji] {name}: {e}")
+                except Exception as e:
+                    fail += 1
+                    print(f"[emoji] {name}: {e!r}")
+                if i % 5 == 0:
+                    try:
+                        await interaction.edit_original_response(embed=discord.Embed(
+                            title="⏳ Загружаю эмодзи", description=f"{i} / {len(todo)}", color=discord.Color.pink()))
+                    except Exception:
+                        pass
+                await asyncio.sleep(1.2)
+        finally:
+            _emoji_busy = False
+        text = f"✅ Загружено: **{ok}**" + (f"\n⚠️ Не удалось: **{fail}**" if fail else "")
+        if reason:
+            text += f"\n❌ Остановлено: {reason}"
+        log(f"😊 {interaction.user.mention} загрузил(а) эмодзи из набора: {ok}")
+        try:
+            await interaction.edit_original_response(
+                embed=discord.Embed(title="😊 Готово", description=text, color=discord.Color.pink()),
+                view=EmojiView(interaction.user.id, self.guild))
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Удалить эмодзи набора", style=discord.ButtonStyle.danger, emoji="🗑", row=0)
+    async def del_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        files = emoji_files()
+        mine = [e for e in self.guild.emojis if e.name in files and not e.managed]
+        await interaction.response.edit_message(
+            embed=discord.Embed(
+                title="Удалить эмодзи набора?",
+                description=f"Будет удалено **{len(mine)}** эмодзи с именами из набора. Остальные не тронем.",
+                color=discord.Color.red()),
+            view=EmojiDeleteConfirm(self.owner, self.guild, mine))
+
+
+class EmojiDeleteConfirm(OwnerView):
+    def __init__(self, owner, guild, items):
+        super().__init__(owner)
+        self.guild, self.items = guild, items
+
+    @discord.ui.button(label="Да, удалить", style=discord.ButtonStyle.danger)
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        await interaction.response.edit_message(
+            embed=discord.Embed(title="⏳ Удаляю", description=f"0 / {len(self.items)}", color=discord.Color.red()), view=None)
+        n = 0
+        for e in self.items:
+            try:
+                await e.delete(reason=f"Набор эмодзи: {interaction.user}")
+                n += 1
+            except Exception as ex:
+                print(f"[emoji] delete {e.name}: {ex!r}")
+            await asyncio.sleep(0.6)
+        log(f"😊 {interaction.user.mention} удалил(а) эмодзи набора: {n}")
+        try:
+            await interaction.edit_original_response(
+                embed=discord.Embed(title="🗑 Удалено", description=f"Удалено эмодзи: **{n}**", color=discord.Color.pink()),
+                view=EmojiView(interaction.user.id, self.guild))
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Отмена", style=discord.ButtonStyle.secondary)
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(embed=emoji_embed(self.guild), view=EmojiView(self.owner, self.guild))
+
+
+@bot.tree.command(name="emoji", description="Набор милых эмодзи: загрузить на сервер или удалить")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def emoji_cmd(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    if not emoji_files():
+        return await interaction.response.send_message("Папка emoji/ пуста или не найдена рядом с main.py.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=emoji_embed(interaction.guild), view=EmojiView(interaction.user.id, interaction.guild), ephemeral=True)
+
+
+
 @bot.event
 async def on_ready():
     print(f"Бот запущен как {bot.user}")
