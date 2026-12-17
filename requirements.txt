@@ -1,2 +1,3 @@
 discord.py>=2.6
 tzdata
+anthropic; python_version >= "3.10"
