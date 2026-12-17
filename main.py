@@ -1666,6 +1666,7 @@ class Bot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
+        asyncio.create_task(asyncio.to_thread(_preload_ai))
         old_ver = load()
         load_audit()
         load_members()
@@ -5816,6 +5817,14 @@ def ai_usage():
     return u
 
 
+def _preload_ai():
+    """Заранее подгружает пакет anthropic в отдельном потоке: на слабом хостинге это занимает секунды."""
+    try:
+        import anthropic  # noqa: F401
+    except Exception as e:
+        print("ИИ: пакет anthropic не загрузился:", e)
+
+
 def ai_client():
     global _ai_client
     key = os.getenv("ANTHROPIC_API_KEY")
@@ -6085,11 +6094,8 @@ def ai_embed(guild):
     u = ai_usage()
     budget = cfg("ai_budget")
     key = "найден ✅" if os.getenv("ANTHROPIC_API_KEY") else "не задан ❌ (переменная ANTHROPIC_API_KEY на хостинге)"
-    try:
-        import anthropic  # noqa: F401
-        pkg = "установлен ✅"
-    except Exception:
-        pkg = "не установлен ❌"
+    import importlib.util
+    pkg = "установлен ✅" if importlib.util.find_spec("anthropic") else "не установлен ❌"
     intent = "включён ✅" if bot.intents.message_content else "выключен ⚠️"
     onoff = lambda k: "вкл ✅" if cfg(k) else "выкл"
     e = discord.Embed(title="🤖 Живой бот", color=discord.Color.pink())
