@@ -6,3 +6,5 @@ audit_log.json
 audit_log.json.tmp
 members_log.json
 members_log.json.tmp
+bot_data.before_restore.json
+bot_data_*.json

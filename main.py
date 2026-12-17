@@ -1855,6 +1855,8 @@ async def boss_list(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def role_add(interaction: discord.Interaction, role: discord.Role):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
     async with lock:
         if str(role.id) not in data["roles"]:
             data["roles"].append(str(role.id))
@@ -1867,6 +1869,8 @@ async def role_add(interaction: discord.Interaction, role: discord.Role):
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def role_remove(interaction: discord.Interaction, role: discord.Role):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
     async with lock:
         if str(role.id) in data["roles"]:
             data["roles"].remove(str(role.id))
@@ -2705,7 +2709,10 @@ async def restore(interaction: discord.Interaction, file: discord.Attachment):
     async with lock:
         with open("bot_data.before_restore.json", "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)  # страховка: текущее состояние перед заменой
+        keep_usage = copy.deepcopy(data.get("ai_usage"))
         apply_loaded(loaded)
+        if keep_usage:                       # расход на ИИ за месяц копией не сбрасывается
+            data["ai_usage"] = keep_usage
         save()
     await refresh_panels()
     log(f"♻️ {interaction.user.mention} восстановил(а) данные из копии")
@@ -3905,13 +3912,21 @@ class GwProofModal(discord.ui.Modal):
                 "Канал проверки заявок недоступен. Сообщи администрации.", ephemeral=True)
 
         files = []
+        rejected = 0
         for i, a in enumerate(self.shots.values, 1):
-            ext = os.path.splitext(a.filename)[1][:6] or ".png"
+            ext = os.path.splitext(a.filename)[1].lower()
+            if (ext not in GW_IMAGE_EXT or (a.content_type and not a.content_type.startswith("image/"))
+                    or a.size > GW_MAX_FILE):
+                rejected += 1
+                continue
             try:
                 files.append(await a.to_file(filename=f"proof{i}{ext}"))
             except discord.HTTPException:
                 pass
         if not files:
+            if rejected:
+                return await interaction.followup.send(
+                    "Принимаются только картинки (png, jpg, webp, gif) до 8 МБ. Приложи скриншоты.", ephemeral=True)
             return await interaction.followup.send("Не удалось загрузить файлы, попробуй ещё раз.", ephemeral=True)
 
         note = self.note.value.strip()
@@ -3984,8 +3999,21 @@ class GiveawayView(discord.ui.View):
 
 
 # ----- Проверка заявок -----
+GW_IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+GW_MAX_FILE = 8 * 1024 * 1024
+
+
+def gw_is_own_review(interaction):
+    """Свою заявку проверять нельзя (админам можно)."""
+    rv = gw_reviews().get(str(interaction.message.id)) if interaction.message else None
+    return bool(rv and rv.get("u") == str(interaction.user.id) and not is_admin(interaction.user))
+
+
 async def gw_decide(interaction, ok, reason=""):
     """Принять или отклонить заявку. Вызывается кнопкой или окном причины."""
+    if gw_is_own_review(interaction):
+        return await interaction.response.send_message(
+            "Свою заявку проверять нельзя: её рассмотрит другой модератор.", ephemeral=True)
     msg = interaction.message
     async with lock:
         rv = gw_reviews().get(str(msg.id))
@@ -4060,6 +4088,9 @@ class GwReviewView(discord.ui.View):
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not is_registrar(interaction.user):
             return await interaction.response.send_message("Проверять заявки могут регистраторы и админы.", ephemeral=True)
+        if gw_is_own_review(interaction):
+            return await interaction.response.send_message(
+                "Свою заявку проверять нельзя: её рассмотрит другой модератор.", ephemeral=True)
         await interaction.response.send_modal(GwRejectModal())
 
 
