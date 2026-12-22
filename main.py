@@ -304,6 +304,12 @@ def members_touch(member, joined=False, skip_nick=False):
         changed |= _hist_add(rec, "nick", member.nick, now)
     changed |= _hist_add(rec, "gn", getattr(member, "global_name", None), now)
     changed |= _hist_add(rec, "un", member.name, now)
+    roles = getattr(member, "roles", None)
+    if roles is not None:
+        rl = [[r.id, r.name] for r in sorted(roles, key=lambda r: -r.position) if not r.is_default()]
+        if rec.get("rl") != rl:
+            rec["rl"] = rl
+            changed = True
     joined_ts = int(member.joined_at.timestamp()) if member.joined_at else now
     if joined or rec.get("joined") is None:
         if rec.get("joined") != joined_ts or rec.get("left"):
@@ -5724,7 +5730,20 @@ def member_card(guild, uid, rec):
     embed.add_field(name="Отображаемое имя", value=rec.get("gn") or "—", inline=True)
     embed.add_field(name="Ник на сервере", value=rec.get("nick") or "—", inline=True)
     if rec.get("joined"):
-        embed.add_field(name="Зашёл(ла)", value=f"<t:{rec['joined']}:f>", inline=True)
+        embed.add_field(name="Дата входа", value=f"<t:{rec['joined']}:f>", inline=True)
+    if not now_in and rec.get("left"):
+        embed.add_field(name="Дата выхода",
+                        value=f"<t:{rec['left']}:f>" + (" (примерно)" if rec.get("lx") else ""), inline=True)
+    rl = rec.get("rl")
+    if now_in:
+        gm = guild.get_member(int(uid))
+        rl = [[r.id, r.name] for r in sorted(gm.roles, key=lambda r: -r.position) if not r.is_default()]
+    if rl:
+        live = {r.id for r in guild.roles}
+        txt = " ".join(f"<@&{i}>" if i in live else f"`{n}`" for i, n in rl)
+        embed.add_field(name="Роли" if now_in else "Роли на момент выхода", value=txt[:1000], inline=False)
+    elif rl is not None or now_in:
+        embed.add_field(name="Роли" if now_in else "Роли на момент выхода", value="нет", inline=False)
     embed.add_field(name="Впервые замечен(а)", value=f"<t:{rec['first']}:f>", inline=True)
     labels = {"nick": "ник", "gn": "имя", "un": "логин"}
     hist = [f"<t:{h['t']}:d> {labels[h['k']]}: {h['v']}" for h in rec["hist"]][-12:]
