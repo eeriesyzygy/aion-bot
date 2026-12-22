@@ -19,6 +19,8 @@ from discord.ext import commands, tasks
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
 MEMBERS_FILE = "members_log.json"     # реестр участников: имена и ники, в том числе тех, кто вышел
+VOICE_FILE = "voice_log.json"         # время в голосовых каналах по дням
+VOICE_KEEP_DAYS = 400
 MEMBERS_KEEP_DAYS = 730         # сколько хранить запись о вышедшем (2 года)
 AUDIT_FILE = "audit_log.json"       # архив действий (ники, роли, важные события сервера)
 AUDIT_MAX = 5000                # сколько записей хранить
@@ -1775,6 +1777,7 @@ class Bot(commands.Bot):
         old_ver = load()
         load_audit()
         load_members()
+        load_voice()
         panel_view = PanelView()
         if panel_view.children:
             self.add_view(panel_view)
@@ -5540,6 +5543,11 @@ async def audit_flush_loop():
         flush_members()
     except Exception as e:
         print("Не удалось сохранить архив действий:", e)
+    try:
+        voice_accrue_all()
+        flush_voice()
+    except Exception as e:
+        print("Не удалось сохранить статистику голоса:", e)
 
 
 AUDIT_PAGE = 10
@@ -5798,6 +5806,242 @@ async def find_cmd(interaction: discord.Interaction, query: str):
     await interaction.response.send_message(
         embed=find_embed(interaction.guild, query, results), view=FindView(interaction.user.id, interaction.guild, results),
         ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------------- Статистика голосовых каналов ----------------
+_voice = {}         # "ГГГГ-ММ-ДД" -> id участника -> {id канала: секунды}
+_voice_dirty = False
+_vs = {}            # id участника -> [с какого момента считаем, id канала]
+VOICE_PERIODS = {"day": ("День", 1), "week": ("Неделя", 7), "month": ("Месяц", 30), "year": ("Год", 365)}
+VOICE_PAGE = 20
+
+
+def load_voice():
+    global _voice
+    _voice = {}
+    if os.path.exists(VOICE_FILE):
+        try:
+            with open(VOICE_FILE, encoding="utf-8") as f:
+                _voice = json.load(f)
+        except Exception as e:
+            print("Не удалось прочитать статистику голоса:", e)
+            _voice = {}
+
+
+def flush_voice():
+    global _voice_dirty
+    if not _voice_dirty:
+        return
+    cut = (now_dt() - timedelta(days=VOICE_KEEP_DAYS)).strftime("%Y-%m-%d")
+    for k in [k for k in _voice if k < cut]:
+        del _voice[k]
+    tmp = VOICE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_voice, f, ensure_ascii=False)
+    os.replace(tmp, VOICE_FILE)
+    _voice_dirty = False
+
+
+def voice_add(uid, chid, t0, t1):
+    """Добавляет время t0..t1 по дням (по часовому поясу сервера), деля по полуночи."""
+    global _voice_dirty
+    tz = get_tz()
+    while t1 - t0 > 0.01:
+        d0 = datetime.fromtimestamp(t0, tz)
+        mid = (d0 + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        nxt = min(t1, mid)
+        b = _voice.setdefault(d0.strftime("%Y-%m-%d"), {}).setdefault(str(uid), {})
+        b[str(chid)] = round(b.get(str(chid), 0) + (nxt - t0), 1)
+        t0 = nxt
+        _voice_dirty = True
+
+
+def voice_accrue(uid, now=None):
+    st = _vs.get(uid)
+    if st:
+        now = now or time.time()
+        voice_add(uid, st[1], st[0], now)
+        st[0] = now
+
+
+def voice_accrue_all():
+    now = time.time()
+    for uid in list(_vs):
+        voice_accrue(uid, now)
+
+
+def voice_move(member, channel):
+    """Участник зашёл в канал, перешёл или вышел (channel=None). Канал AFK и боты не считаются."""
+    if member.bot:
+        return
+    uid = member.id
+    now = time.time()
+    voice_accrue(uid, now)
+    afk = member.guild.afk_channel
+    if channel is not None and not (afk and channel.id == afk.id):
+        if uid in _vs:
+            _vs[uid][1] = channel.id
+        else:
+            _vs[uid] = [now, channel.id]
+    else:
+        _vs.pop(uid, None)
+
+
+def voice_start_sessions():
+    """При старте бота: кто сейчас сидит в войсе, того начинаем считать."""
+    now = time.time()
+    for g in bot.guilds:
+        afk = g.afk_channel
+        for ch in g.voice_channels + list(getattr(g, "stage_channels", [])):
+            if afk and ch.id == afk.id:
+                continue
+            for m in ch.members:
+                if not m.bot and m.id not in _vs:
+                    _vs[m.id] = [now, ch.id]
+
+
+@bot.listen("on_voice_state_update")
+async def voice_stats_listener(member, before, after):
+    try:
+        b = before.channel.id if before.channel else None
+        a = after.channel.id if after.channel else None
+        if b == a:
+            return          # мьют, камера и т. п. на время не влияют
+        voice_move(member, after.channel)
+    except Exception as e:
+        print("Ошибка статистики голоса:", e)
+
+
+def voice_days(days):
+    t = now_dt()
+    return [(t - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
+
+
+def voice_totals(days):
+    """id участника -> {'total': секунды, 'ch': {id канала: секунды}, 'days': число дней в войсе}"""
+    voice_accrue_all()
+    out = {}
+    for d in voice_days(days):
+        for uid, chs in _voice.get(d, {}).items():
+            r = out.setdefault(uid, {"total": 0.0, "ch": {}, "days": 0})
+            day_sum = sum(chs.values())
+            if day_sum <= 0:
+                continue
+            r["total"] += day_sum
+            r["days"] += 1
+            for c, sec in chs.items():
+                r["ch"][c] = r["ch"].get(c, 0) + sec
+    return out
+
+
+def fmt_dur(sec):
+    sec = int(sec)
+    h, m = sec // 3600, sec % 3600 // 60
+    if h:
+        return f"{h} ч {m:02d} мин"
+    return f"{m} мин" if m else ("меньше минуты" if sec else "0")
+
+
+def voice_name(guild, uid):
+    if guild.get_member(int(uid)):
+        return f"<@{uid}>"
+    rec = _members.get(uid)
+    return f"🔴 {member_label(rec)} (вышел(ла))" if rec else f"🔴 вышел(ла) `{uid}`"
+
+
+def voice_ranking(days):
+    tot = voice_totals(days)
+    return sorted(((u, r["total"]) for u, r in tot.items() if r["total"] >= 1), key=lambda x: -x[1])
+
+
+class VoiceView(OwnerView):
+    def __init__(self, owner, guild, period="day", page=0):
+        super().__init__(owner)
+        self.guild, self.period = guild, period
+        self.rows = voice_ranking(VOICE_PERIODS[period][1])
+        self.pages = max(1, -(-len(self.rows) // VOICE_PAGE))
+        self.page = min(page, self.pages - 1)
+        for key, (label, _d) in VOICE_PERIODS.items():
+            b = discord.ui.Button(label=label, row=0,
+                                  style=discord.ButtonStyle.primary if key == period else discord.ButtonStyle.secondary)
+            b.callback = self._period_cb(key)
+            self.add_item(b)
+        if self.pages > 1:
+            for text, delta in (("◀", -1), ("▶", 1)):
+                b = discord.ui.Button(label=text, row=1, style=discord.ButtonStyle.secondary,
+                                      disabled=not (0 <= self.page + delta < self.pages))
+                b.callback = self._page_cb(delta)
+                self.add_item(b)
+
+    def _period_cb(self, key):
+        async def cb(interaction: discord.Interaction):
+            v = VoiceView(self.owner, self.guild, key, 0)
+            await interaction.response.edit_message(embed=v.embed(), view=v)
+        return cb
+
+    def _page_cb(self, delta):
+        async def cb(interaction: discord.Interaction):
+            v = VoiceView(self.owner, self.guild, self.period, self.page + delta)
+            await interaction.response.edit_message(embed=v.embed(), view=v)
+        return cb
+
+    def embed(self):
+        label, days = VOICE_PERIODS[self.period]
+        start = self.page * VOICE_PAGE
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        lines = []
+        for i, (uid, sec) in enumerate(self.rows[start:start + VOICE_PAGE], start + 1):
+            lines.append(f"{medals.get(i, f'`{i}.`')} {voice_name(self.guild, uid)} — **{fmt_dur(sec)}**")
+        desc = "\n".join(lines) or "За этот период в голосовых каналах никого не было."
+        span = {1: "сегодня", 7: "последние 7 дней", 30: "последние 30 дней", 365: "последние 365 дней"}[days]
+        e = discord.Embed(title=f"🎙 Голосовые каналы: {label.lower()}", description=desc, color=discord.Color.blurple())
+        total = sum(sec for _u, sec in self.rows)
+        foot = f"{span} · людей: {len(self.rows)} · всего: {fmt_dur(total)}"
+        if self.pages > 1:
+            foot += f" · стр. {self.page + 1}/{self.pages}"
+        afk = self.guild.afk_channel
+        if afk:
+            foot += f" · канал «{afk.name}» не считается"
+        e.set_footer(text=foot[:2000])
+        return e
+
+
+def voice_card(guild, user):
+    uid = str(user.id)
+    e = discord.Embed(title=f"🎙 Голос: {getattr(user, 'display_name', None) or user.name}",
+                      description=f"<@{uid}>" + ("" if guild.get_member(user.id) else " · 🔴 не на сервере"),
+                      color=discord.Color.blurple())
+    for key, (label, d) in VOICE_PERIODS.items():
+        r = voice_totals(d).get(uid)
+        e.add_field(name=label, value=fmt_dur(r["total"]) if r else "0", inline=True)
+    r = voice_totals(30).get(uid)
+    if r:
+        e.add_field(name="Дней в войсе за 30 дней", value=str(r["days"]), inline=True)
+        top = sorted(r["ch"].items(), key=lambda x: -x[1])[:5]
+        txt = "\n".join(f"{(guild.get_channel(int(c)).mention if guild.get_channel(int(c)) else '`удалённый канал`')} — {fmt_dur(sec)}"
+                        for c, sec in top)
+        e.add_field(name="Любимые каналы (30 дней)", value=txt, inline=False)
+    if uid in _vs:
+        ch = guild.get_channel(_vs[uid][1])
+        e.add_field(name="Сейчас", value=f"в канале {ch.mention}" if ch else "в войсе", inline=False)
+    e.set_footer(text="Статистика ведётся с момента включения этой функции")
+    return e
+
+
+@bot.tree.command(name="voice", description="Статистика времени в голосовых каналах: день, неделя, месяц, год")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+@app_commands.rename(user="участник")
+@app_commands.describe(user="Показать статистику одного человека (без него: общий рейтинг всех)")
+async def voice_cmd(interaction: discord.Interaction, user: discord.User = None):
+    if not is_officer(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    none = discord.AllowedMentions.none()
+    if user is not None:
+        return await interaction.response.send_message(embed=voice_card(interaction.guild, user), ephemeral=True,
+                                                       allowed_mentions=none)
+    v = VoiceView(interaction.user.id, interaction.guild)
+    await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True, allowed_mentions=none)
 
 
 # ---------------- Набор эмодзи ----------------
@@ -6553,6 +6797,7 @@ async def on_ready():
         if not _backfilled:
             _backfilled = True
             spawn(members_backfill())
+            voice_start_sessions()
     except Exception as e:
         print("Ошибка реестра участников:", e)
 

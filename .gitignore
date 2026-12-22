@@ -8,3 +8,5 @@ members_log.json
 members_log.json.tmp
 bot_data.before_restore.json
 bot_data_*.json
+voice_log.json
+voice_log.json.tmp
