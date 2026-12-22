@@ -241,6 +241,8 @@ _bg_tasks = set()
 # ---------------- Реестр участников (имена и ники, в том числе вышедших) ----------------
 _members = {}           # id -> запись
 _members_dirty = False
+_pending_exit = {}      # id -> запись о кике/бане, которая пришла раньше, чем событие выхода
+_backfilled = False
 
 
 def load_members():
@@ -305,13 +307,26 @@ def members_touch(member, joined=False, skip_nick=False):
     joined_ts = int(member.joined_at.timestamp()) if member.joined_at else now
     if joined or rec.get("joined") is None:
         if rec.get("joined") != joined_ts or rec.get("left"):
+            _ex_archive(rec)
             rec["joined"], rec["left"], rec["lx"] = joined_ts, None, False
             changed = True
     elif rec.get("left"):
+        _ex_archive(rec)
         rec["left"], rec["lx"] = None, False
         changed = True
     if changed:
         _members_dirty = True
+
+
+def _ex_archive(rec):
+    """Когда человек вернулся на сервер, прошлый уход уходит в историю (последние 5)."""
+    ex = rec.pop("ex", None)
+    if ex and rec.get("left"):
+        ex = dict(ex)
+        ex["left"] = rec["left"]
+        hist = rec.setdefault("xh", [])
+        hist.append(ex)
+        del hist[:-5]
 
 
 def members_left(member):
@@ -322,8 +337,92 @@ def members_left(member):
         rec = _members.get(str(member.id))
         if rec is None:
             return
-    rec["left"], rec["lx"] = int(time.time()), False
+    now = int(time.time())
+    rec["left"], rec["lx"] = now, False
+    pend = _pending_exit.pop(str(member.id), None)
+    if pend and now - pend["at"] < 120:             # запись о кике/бане пришла раньше выхода
+        rec["ex"] = pend
+    else:
+        rec["ex"] = {"t": "left", "at": now}
     _members_dirty = True
+
+
+def members_exit_from_entry(entry, backfill=False):
+    """Запоминает, кто и почему кикнул или забанил участника (из журнала аудита Discord)."""
+    global _members_dirty
+    act = entry.action
+    if act == discord.AuditLogAction.kick:
+        t = "kick"
+    elif act == discord.AuditLogAction.ban:
+        t = "ban"
+    elif act == discord.AuditLogAction.unban:
+        t = "unban"
+    else:
+        return
+    tid = getattr(entry, "target_id", None)
+    if tid is None and getattr(entry, "target", None) is not None:
+        tid = getattr(entry.target, "id", None)
+    if tid is None:
+        return
+    key = str(tid)
+    now = int(time.time())
+    at = int(entry.created_at.timestamp()) if getattr(entry, "created_at", None) else now
+    user = getattr(entry, "user", None)
+    bn = getattr(user, "display_name", None) or getattr(user, "name", None)
+    rec = _members.get(key)
+    if t == "unban":
+        if rec and rec.get("ex") and rec["ex"].get("t") == "ban":
+            rec["ex"]["ub"] = {"by": entry.user_id, "bn": bn, "at": at}
+            _members_dirty = True
+        return
+    ex = {"t": t, "by": entry.user_id, "bn": bn, "r": (entry.reason or None), "at": at}
+    for k in [k for k, v in _pending_exit.items() if now - v["at"] > 120]:
+        del _pending_exit[k]
+    if rec is None:
+        return
+    if not rec.get("left"):
+        if not backfill:
+            _pending_exit[key] = ex                  # событие выхода ещё не пришло
+        return
+    cur = rec.get("ex")
+    near = abs(rec["left"] - at) < 120
+    if backfill:
+        if rec.get("lx") and at >= (rec.get("joined") or 0):
+            rec["left"], rec["lx"] = (at if t == "kick" else rec["left"]), (False if t == "kick" else rec["lx"])
+            rec["ex"] = ex
+        elif near and (cur is None or cur.get("t") == "left"):
+            rec["ex"] = ex
+        elif t == "ban" and at >= rec["left"] and (cur is None or cur.get("t") in ("left", "kick")):
+            rec["ex"] = ex
+        else:
+            return
+    elif t == "ban" or near:
+        rec["ex"] = ex
+    else:
+        return
+    _members_dirty = True
+
+
+async def members_backfill():
+    """При старте: подтягивает из журнала аудита кики и баны, которые случились, пока бот был выключен."""
+    for g in bot.guilds:
+        entries = []
+        for action in (discord.AuditLogAction.kick, discord.AuditLogAction.ban, discord.AuditLogAction.unban):
+            try:
+                async for e in g.audit_logs(limit=100, action=action):
+                    entries.append(e)
+            except discord.Forbidden:
+                print("Реестр участников: у бота нет права «Просмотр журнала аудита», кики и баны за время простоя не подтянуты.")
+                break
+            except Exception as e:
+                print("Реестр участников: не удалось прочитать журнал аудита:", e)
+                break
+        entries.sort(key=lambda e: e.created_at)
+        for e in entries:
+            try:
+                members_exit_from_entry(e, backfill=True)
+            except Exception as ex:
+                print("Реестр участников: ошибка записи кика/бана:", ex)
 
 
 def members_sync():
@@ -2814,6 +2913,10 @@ async def on_audit_log_entry_create(entry: discord.AuditLogEntry):
         audit_from_entry(entry)
     except Exception as e:
         print("Ошибка архива действий:", e)
+    try:
+        members_exit_from_entry(entry)
+    except Exception as e:
+        print("Ошибка реестра участников (кик/бан):", e)
     if not cfg("an_on"):
         return
     cat = an_category(entry)
@@ -5563,16 +5666,60 @@ async def audit_cmd(interaction: discord.Interaction):
 
 
 # ---------------- Поиск участника ----------------
+def member_state(guild, uid, rec, plain=False):
+    """Короткий статус: на сервере / вышел / кикнут / забанен."""
+    if guild.get_member(int(uid)) is not None:
+        return "🟢 на сервере"
+    ex = rec.get("ex") or {}
+    when = "" if plain or not rec.get("left") else f" <t:{rec['left']}:R>"
+    if ex.get("t") == "ban":
+        s = "🔨 забанен(а)" + (", потом разбанен(а)" if ex.get("ub") else "")
+    elif ex.get("t") == "kick":
+        s = "🥾 кикнут(а)"
+    elif rec.get("left"):
+        s = "🔴 вышел(ла)"
+    else:
+        s = "🔴 не на сервере"
+    return s + when
+
+
+def _by_text(ex):
+    by = ex.get("by")
+    if by and bot.user is not None and by == bot.user.id:
+        return "бот (защита сервера)"
+    if by:
+        return f"<@{by}>" + (f" ({ex['bn']})" if ex.get("bn") else "")
+    return ex.get("bn") or "неизвестно"
+
+
 def member_card(guild, uid, rec):
     now_in = guild.get_member(int(uid)) is not None
-    if now_in:
-        status = "🟢 на сервере"
-    elif rec.get("left"):
-        status = f"🔴 вышел(ла) <t:{rec['left']}:R>" + (" (точная дата неизвестна)" if rec.get("lx") else "")
-    else:
-        status = "🔴 не на сервере"
+    status = member_state(guild, uid, rec)
+    if not now_in and rec.get("left") and rec.get("lx"):
+        status += " (точная дата неизвестна)"
     embed = discord.Embed(title=f"👤 {member_label(rec)}", color=discord.Color.green() if now_in else discord.Color.red(),
                           description=f"<@{uid}> · ID `{uid}`\n{status}")
+    ex = rec.get("ex")
+    if not now_in and rec.get("left"):
+        if ex and ex.get("t") in ("kick", "ban"):
+            embed.add_field(name="Кто кикнул" if ex["t"] == "kick" else "Кто забанил", value=_by_text(ex), inline=True)
+            embed.add_field(name="Причина", value=(ex.get("r") or "не указана")[:500], inline=True)
+            if ex.get("ub"):
+                embed.add_field(name="Разбан", value=f"<t:{ex['ub']['at']}:f> · {_by_text(ex['ub'])}", inline=False)
+        elif ex and ex.get("t") == "left":
+            embed.add_field(name="Как ушёл(ла)", value="сам(а): кика и бана в журнале аудита нет", inline=False)
+        else:
+            embed.add_field(name="Как ушёл(ла)",
+                            value="неизвестно: запись о выходе появилась до этого обновления или пока бот был выключен", inline=False)
+    if rec.get("xh"):
+        old = []
+        for x in rec["xh"][-3:]:
+            what = {"kick": "кикнут(а)", "ban": "забанен(а)"}.get(x.get("t"), "вышел(ла) сам(а)")
+            line = f"<t:{x.get('left') or x['at']}:d> {what}"
+            if x.get("t") in ("kick", "ban"):
+                line += f" · {_by_text(x)} · {(x.get('r') or 'без причины')[:80]}"
+            old.append(line)
+        embed.add_field(name="Прошлые уходы", value="\n".join(old)[:1000], inline=False)
     embed.add_field(name="Имя пользователя", value=rec.get("un") or "—", inline=True)
     embed.add_field(name="Отображаемое имя", value=rec.get("gn") or "—", inline=True)
     embed.add_field(name="Ник на сервере", value=rec.get("nick") or "—", inline=True)
@@ -5595,7 +5742,7 @@ class FindView(OwnerView):
         if self.results:
             opts = []
             for uid, rec in self.results:
-                state = "на сервере" if guild.get_member(int(uid)) else "вышел(ла)"
+                state = member_state(guild, uid, rec, plain=True)[2:].strip()
                 opts.append(discord.SelectOption(label=member_label(rec)[:100], value=uid,
                                                  description=f"{rec.get('un') or '?'} · {state}"[:100]))
             sel = discord.ui.Select(placeholder="Показать подробности…", options=opts)
@@ -5612,10 +5759,7 @@ class FindView(OwnerView):
 def find_embed(guild, query, results):
     lines = []
     for uid, rec in results[:15]:
-        if guild.get_member(int(uid)):
-            state = "🟢 на сервере"
-        else:
-            state = "🔴 вышел(ла)" + (f" <t:{rec['left']}:R>" if rec.get("left") else "")
+        state = member_state(guild, uid, rec)
         lines.append(f"**{member_label(rec)}** · {rec.get('un') or '?'} · <@{uid}> · {state}")
     desc = "\n".join(lines) or "Никого не нашёл. Реестр знает только тех, кто был на сервере после запуска бота."
     embed = discord.Embed(title=f"🔎 Поиск: «{query}»", description=desc, color=discord.Color.blurple())
@@ -6386,6 +6530,10 @@ async def on_ready():
     try:
         members_sync()
         print(f"Реестр участников: {len(_members)} записей")
+        global _backfilled
+        if not _backfilled:
+            _backfilled = True
+            spawn(members_backfill())
     except Exception as e:
         print("Ошибка реестра участников:", e)
 
