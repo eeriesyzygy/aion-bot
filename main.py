@@ -6937,6 +6937,8 @@ def inactive_report(guild, days, role=None):
     """Возвращает (строки, сколько неактивных, всего, новичков, в отпуске, с какой даты есть учёт)."""
     now = time.time()
     raids = raid_log()
+    if role is None:  # по умолчанию только состав (роль для пинга, «Состав»)
+        role = get_ping_role(guild)
     rows, total, new, vac = [], 0, 0, 0
     for m in guild.members:
         if m.bot or (role is not None and role not in m.roles):
@@ -6958,7 +6960,8 @@ def inactive_report(guild, days, role=None):
         tail = f"{act[1]} <t:{act[0]}:R>" if act else "нет данных"
         lines.append(f"{m.mention} · {short(m.display_name, 24)} — {tail}")
     since = min(list(_voice) + list(_game), default=None)
-    foot = f"{len(rows)} из {total} · новичков {new}, в отпуске {vac} не считаются"
+    foot = f"{len(rows)} из {total}" + (f" (роль {short(role.name, 20)})" if role else "") \
+        + f" · новичков {new}, в отпуске {vac} не считаются"
     if since:
         foot += f" · учёт войса и игры с {since[8:]}.{since[5:7]}"
     return lines, foot
@@ -6967,7 +6970,7 @@ def inactive_report(guild, days, role=None):
 @bot.tree.command(name="inactive", description="Кто давно не ходил в рейды, не сидел в войсе и не отвечал")
 @app_commands.guild_only()
 @app_commands.rename(days="дней", role="роль")
-@app_commands.describe(days="Сколько дней без активности (по умолчанию из настроек)", role="Проверять только эту роль")
+@app_commands.describe(days="Сколько дней без активности (по умолчанию из настроек)", role="Проверять только эту роль (по умолчанию — «Состав»)")
 async def inactive_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = None,
                        role: discord.Role = None):
     if not has_access(interaction.user, "check"):
