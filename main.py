@@ -50,6 +50,7 @@ MAX_NICK = 32                   # максимальная длина ника �
 DEFAULT_SETTINGS = {
     "registrar_role": None,     # id роли; None = искать по названию REGISTRAR_ROLE
     "officer_role": None,       # id роли; None = искать по названию OFFICER_ROLE
+    "voice_role": None,         # id роли состава: доступ к /voice (кроме админов и офицеров)
     "ping_role": None,          # id роли; None = по названию PING_ROLE; "off" = не пинговать
     "tz": "Europe/Moscow",      # часовой пояс, в котором вводится время
     "reminders": [15, 0],       # за сколько минут до начала напоминать (0 = в момент начала)
@@ -220,6 +221,14 @@ def is_officer(member):
     if rid:
         return any(str(r.id) == rid for r in member.roles)
     return any(r.name == OFFICER_ROLE for r in member.roles)
+
+
+def can_voice(member):
+    """/voice: админы, офицеры и роль состава, выбранная кнопкой «Доступ» в самой команде."""
+    if is_officer(member):
+        return True
+    rid = cfg("voice_role")
+    return bool(rid) and any(str(r.id) == rid for r in member.roles)
 
 
 def get_ping_role(guild):
@@ -2570,6 +2579,12 @@ def settings_embed(guild):
     embed = discord.Embed(title="⚙️ Настройки бота", color=discord.Color.blurple())
     embed.add_field(name="Роль регистратора", value=registrar, inline=True)
     embed.add_field(name="Роль офицера (/find, /audit)", value=officer, inline=True)
+    if s.get("voice_role"):
+        role = guild.get_role(int(s["voice_role"]))
+        voice = role.mention if role else "роль удалена, выбери заново"
+    else:
+        voice = "только админы и офицеры"
+    embed.add_field(name="Роль состава (/voice)", value=voice, inline=True)
     embed.add_field(name="Роль для пинга сборов", value=ping, inline=True)
     embed.add_field(name="Канал журнала", value=channel, inline=True)
     embed.add_field(name="Часовой пояс", value=f"{s['tz']} (сейчас {now_dt().strftime('%H:%M')})", inline=True)
@@ -5955,9 +5970,9 @@ def voice_ranking(days):
 
 
 class VoiceView(OwnerView):
-    def __init__(self, owner, guild, period="day", page=0):
+    def __init__(self, owner, guild, period="day", page=0, admin=False):
         super().__init__(owner)
-        self.guild, self.period = guild, period
+        self.guild, self.period, self.admin = guild, period, admin
         self.rows = voice_ranking(VOICE_PERIODS[period][1])
         self.pages = max(1, -(-len(self.rows) // VOICE_PAGE))
         self.page = min(page, self.pages - 1)
@@ -5972,16 +5987,29 @@ class VoiceView(OwnerView):
                                       disabled=not (0 <= self.page + delta < self.pages))
                 b.callback = self._page_cb(delta)
                 self.add_item(b)
+        if admin:
+            b = discord.ui.Button(label="Доступ", emoji="🔑", row=2, style=discord.ButtonStyle.secondary)
+            b.callback = self._access_cb
+            self.add_item(b)
+
+    async def _access_cb(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        rid = cfg("voice_role")
+        role = self.guild.get_role(int(rid)) if rid else None
+        await interaction.response.send_message(
+            f"Кто может пользоваться `/voice`, кроме админов и офицеров.\nСейчас: {role.mention if role else 'никто'}",
+            view=VoiceAccessView(), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     def _period_cb(self, key):
         async def cb(interaction: discord.Interaction):
-            v = VoiceView(self.owner, self.guild, key, 0)
+            v = VoiceView(self.owner, self.guild, key, 0, self.admin)
             await interaction.response.edit_message(embed=v.embed(), view=v)
         return cb
 
     def _page_cb(self, delta):
         async def cb(interaction: discord.Interaction):
-            v = VoiceView(self.owner, self.guild, self.period, self.page + delta)
+            v = VoiceView(self.owner, self.guild, self.period, self.page + delta, self.admin)
             await interaction.response.edit_message(embed=v.embed(), view=v)
         return cb
 
@@ -6004,6 +6032,37 @@ class VoiceView(OwnerView):
             foot += f" · канал «{afk.name}» не считается"
         e.set_footer(text=foot[:2000])
         return e
+
+
+class VoiceAccessView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=300)
+        sel = discord.ui.RoleSelect(placeholder="Роль состава", row=0)
+        sel.callback = self.on_pick
+        self.add_item(sel)
+        off = discord.ui.Button(label="Убрать доступ", emoji="🚫", row=1, style=discord.ButtonStyle.danger)
+        off.callback = self.on_off
+        self.add_item(off)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        rid = interaction.data["values"][0]
+        async with lock:
+            data["settings"]["voice_role"] = rid
+            save()
+        log(f"⚙️ {interaction.user.mention} дал(а) доступ к /voice роли <@&{rid}>")
+        await interaction.response.edit_message(content=f"✅ Теперь `/voice` доступна роли <@&{rid}>.", view=None,
+                                                allowed_mentions=discord.AllowedMentions.none())
+
+    async def on_off(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        async with lock:
+            data["settings"]["voice_role"] = None
+            save()
+        log(f"⚙️ {interaction.user.mention} убрал(а) доступ к /voice у роли состава")
+        await interaction.response.edit_message(content="✅ Доступ убран: `/voice` только для админов и офицеров.", view=None)
 
 
 def voice_card(guild, user):
@@ -6029,18 +6088,17 @@ def voice_card(guild, user):
 
 
 @bot.tree.command(name="voice", description="Статистика времени в голосовых каналах: день, неделя, месяц, год")
-@app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 @app_commands.rename(user="участник")
 @app_commands.describe(user="Показать статистику одного человека (без него: общий рейтинг всех)")
 async def voice_cmd(interaction: discord.Interaction, user: discord.User = None):
-    if not is_officer(interaction.user):
+    if not can_voice(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     none = discord.AllowedMentions.none()
     if user is not None:
         return await interaction.response.send_message(embed=voice_card(interaction.guild, user), ephemeral=True,
                                                        allowed_mentions=none)
-    v = VoiceView(interaction.user.id, interaction.guild)
+    v = VoiceView(interaction.user.id, interaction.guild, admin=is_admin(interaction.user))
     await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True, allowed_mentions=none)
 
 
