@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     "inactive_days": 30,        # /inactive по умолчанию: сколько дней без активности
     "rollcall_days": 3,         # /rollcall по умолчанию: сколько дней принимать отклики
     "rollcall_role": None,      # /rollcall по умолчанию: для какой роли (None = для всех)
+    "verify_role": None,        # роль, которую бот выдаёт после подтверждения ника
     "stats_keep_days": 400,     # сколько хранить статистику голоса и игры
     "auto_rc_on": False,        # автоперекличка
     "auto_rc_weeks": 4,         # как часто, в неделях
@@ -6507,6 +6508,28 @@ class VerifyModal(discord.ui.Modal):
         await interaction.followup.send("📨 Заявка отправлена. Результат придёт в личные сообщения.", ephemeral=True)
 
 
+async def vf_give_role(guild, uid):
+    """Выдаёт роль за подтверждённый ник. Возвращает (роль, None) или (None, причина)."""
+    role = guild.get_role(int(cfg("verify_role")))
+    if role is None:
+        return None, "роль удалена, выбери заново в /access → Параметры"
+    member = guild.get_member(uid)
+    if member is None:
+        return None, "человек уже не на сервере"
+    if role in member.roles:
+        return role, None
+    me = guild.me
+    if role.managed or (me is not None and role >= me.top_role):
+        return None, "роль выше роли бота или служебная: подними роль бота выше неё"
+    try:
+        await member.add_roles(role, reason="Ник в игре подтверждён")
+    except discord.Forbidden:
+        return None, "у бота нет права «Управление ролями»"
+    except discord.HTTPException as e:
+        return None, f"ошибка Discord: {e}"
+    return role, None
+
+
 async def vf_decide(interaction, ok, reason=""):
     msg = interaction.message
     uid_s = vf_store()["rv"].get(str(msg.id))
@@ -6534,12 +6557,17 @@ async def vf_decide(interaction, ok, reason=""):
     verdict = ("✅ Подтверждён" if ok else "❌ Отклонён") + f" — {interaction.user.mention}"
     if reason:
         verdict += f"\nПричина: {reason}"
+    given = None
+    if ok and cfg("verify_role"):
+        given, problem = await vf_give_role(interaction.guild, int(uid_s))
+        verdict += f"\n🏷 Выдана роль {given.mention}" if given else f"\n⚠️ Роль не выдана: {problem}"
     embed.add_field(name="Результат", value=verdict, inline=False)
     await interaction.response.edit_message(embed=embed, view=None, allowed_mentions=discord.AllowedMentions.none())
     try:
         user = bot.get_user(int(uid_s)) or await bot.fetch_user(int(uid_s))
         if ok:
-            await user.send(f"✅ Твой ник **{rec['nick']}** в игре подтверждён. Спасибо!")
+            await user.send(f"✅ Твой ник **{rec['nick']}** в игре подтверждён. Спасибо!"
+                            + (f"\nТебе выдана роль **{given.name}**." if given else ""))
         else:
             await user.send("❌ Заявку на подтверждение ника отклонили." + (f"\nПричина: {reason}" if reason else "")
                             + "\nМожно подать новую: команда `/verify`.")
@@ -6847,6 +6875,13 @@ class ParamsView(OwnerView):
         cs = discord.ui.ChannelSelect(row=1, placeholder="Канал автопереклички", channel_types=[discord.ChannelType.text])
         cs.callback = self.on_channel
         self.add_item(cs)
+        vr = discord.ui.RoleSelect(row=3, placeholder="Роль за подтверждённый ник (/verify)")
+        vr.callback = self.on_verify_role
+        self.add_item(vr)
+        nb = discord.ui.Button(label="Не выдавать роль за ник", emoji="🚫", row=4, style=discord.ButtonStyle.secondary,
+                               disabled=not cfg("verify_role"))
+        nb.callback = self.on_verify_off
+        self.add_item(nb)
         btns = (("Сроки", "⏱", discord.ButtonStyle.primary, self.on_terms),
                 (("Автоперекличка: выкл" if cfg("auto_rc_on") else "Автоперекличка: вкл"), "📣",
                  discord.ButtonStyle.danger if cfg("auto_rc_on") else discord.ButtonStyle.success, self.on_rc),
@@ -6866,6 +6901,8 @@ class ParamsView(OwnerView):
         e.add_field(name="Неактивные (/inactive)", value=f"{s['inactive_days']} дн. без активности", inline=True)
         e.add_field(name="Перекличка (/rollcall)", value=f"{s['rollcall_days']} дн. на отклик\nдля: {role}", inline=True)
         e.add_field(name="Хранение статистики", value=f"{s['stats_keep_days']} дн.", inline=True)
+        e.add_field(name="Роль за подтверждённый ник",
+                    value=f"<@&{s['verify_role']}>" if s.get("verify_role") else "не выдаётся", inline=True)
         e.add_field(name="Автоперекличка",
                     value=(f"✅ раз в {s['auto_rc_weeks']} нед. в <#{chan}>" if s["auto_rc_on"] and chan else
                            "⚠️ включена, но нет канала" if s["auto_rc_on"] else "выключена"), inline=True)
@@ -6897,6 +6934,12 @@ class ParamsView(OwnerView):
 
     async def on_role(self, interaction: discord.Interaction):
         await self._set(interaction, rollcall_role=interaction.data["values"][0])
+
+    async def on_verify_role(self, interaction: discord.Interaction):
+        await self._set(interaction, verify_role=interaction.data["values"][0])
+
+    async def on_verify_off(self, interaction: discord.Interaction):
+        await self._set(interaction, verify_role=None)
 
     async def on_all(self, interaction: discord.Interaction):
         await self._set(interaction, rollcall_role=None)
