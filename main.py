@@ -53,6 +53,17 @@ DEFAULT_SETTINGS = {
     "officer_role": None,       # id роли; None = искать по названию OFFICER_ROLE
     "voice_role": None,         # устарело: переносится в /access
     "check_channel": None,      # канал, куда идут проверки ников и итоги переклички
+    "inactive_days": 30,        # /inactive по умолчанию: сколько дней без активности
+    "rollcall_days": 3,         # /rollcall по умолчанию: сколько дней принимать отклики
+    "rollcall_role": None,      # /rollcall по умолчанию: для какой роли (None = для всех)
+    "stats_keep_days": 400,     # сколько хранить статистику голоса и игры
+    "auto_rc_on": False,        # автоперекличка
+    "auto_rc_weeks": 4,         # как часто, в неделях
+    "auto_rc_channel": None,    # куда выкладывать (None = канал проверок)
+    "auto_rc_last": 0,
+    "auto_rep_on": False,       # автоотчёт о неактивных
+    "auto_rep_days": 7,         # как часто, в днях
+    "auto_rep_last": 0,
     "ping_role": None,          # id роли; None = по названию PING_ROLE; "off" = не пинговать
     "tz": "Europe/Moscow",      # часовой пояс, в котором вводится время
     "reminders": [15, 0],       # за сколько минут до начала напоминать (0 = в момент начала)
@@ -1851,6 +1862,7 @@ class Bot(commands.Bot):
         autoclean_loop.start()
         audit_flush_loop.start()
         rollcall_loop.start()
+        auto_check_loop.start()
         giveaway_loop.start()
         birthday_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
@@ -5891,7 +5903,7 @@ def flush_voice():
     global _voice_dirty
     if not _voice_dirty:
         return
-    cut = (now_dt() - timedelta(days=VOICE_KEEP_DAYS)).strftime("%Y-%m-%d")
+    cut = (now_dt() - timedelta(days=cfg("stats_keep_days"))).strftime("%Y-%m-%d")
     for k in [k for k in _voice if k < cut]:
         del _voice[k]
     tmp = VOICE_FILE + ".tmp"
@@ -6149,7 +6161,7 @@ def flush_game():
     global _game_dirty
     if not _game_dirty:
         return
-    cut = (now_dt() - timedelta(days=VOICE_KEEP_DAYS)).strftime("%Y-%m-%d")
+    cut = (now_dt() - timedelta(days=cfg("stats_keep_days"))).strftime("%Y-%m-%d")
     for k in [k for k in _game if k < cut]:
         del _game[k]
     tmp = GAME_FILE + ".tmp"
@@ -6285,6 +6297,9 @@ class AccessView(OwnerView):
                                 disabled=not (st["roles"] or st["users"]))
         clr.callback = self.on_clear
         self.add_item(clr)
+        prm = discord.ui.Button(label="Параметры", emoji="⚙️", row=4, style=discord.ButtonStyle.primary)
+        prm.callback = self.on_params
+        self.add_item(prm)
 
     def embed(self):
         name, cmds = ACCESS_FEATURES[self.feature]
@@ -6347,6 +6362,14 @@ class AccessView(OwnerView):
             save()
         log(f"⚙️ {interaction.user.mention} очистил(а) доступ «{ACCESS_FEATURES[self.feature][0]}»")
         await self._refresh(interaction)
+
+    async def on_params(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        v = ParamsView(interaction.user.id, self.guild)
+        await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
+        v.orig = interaction
 
     async def on_channel(self, interaction: discord.Interaction):
         if not is_admin(interaction.user):
@@ -6669,16 +6692,23 @@ async def rollcall_loop():
             print("Ошибка переклички:", e)
 
 
+def rc_new(guild_id, ch_id, by, days, role_id):
+    return {"guild": guild_id, "ch": ch_id, "by": by, "end": int(time.time()) + days * 86400,
+            "role": role_id, "answers": {}, "done": None}
+
+
 @bot.tree.command(name="rollcall", description="Перекличка: кто ещё играет. Бот покажет, кто не откликнулся")
 @app_commands.guild_only()
 @app_commands.rename(days="дней", role="роль")
-@app_commands.describe(days="Сколько дней принимать отклики (1–14)", role="Только для этой роли (без неё: для всех)")
-async def rollcall_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 14] = 3,
+@app_commands.describe(days="Сколько дней принимать отклики (1–14, по умолчанию из настроек)",
+                       role="Только для этой роли (без неё: роль из настроек или все)")
+async def rollcall_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 14] = None,
                        role: discord.Role = None):
     if not has_access(interaction.user, "check"):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
-    rc = {"guild": interaction.guild_id, "ch": interaction.channel_id, "by": interaction.user.id,
-          "end": int(time.time()) + days * 86400, "role": str(role.id) if role else None, "answers": {}, "done": None}
+    days = days or cfg("rollcall_days")
+    role_id = str(role.id) if role else cfg("rollcall_role")
+    rc = rc_new(interaction.guild_id, interaction.channel_id, interaction.user.id, days, role_id)
     await interaction.response.send_message(embed=rc_embed(rc), view=RollcallView(),
                                             allowed_mentions=discord.AllowedMentions.none())
     msg = await interaction.original_response()
@@ -6707,18 +6737,12 @@ def last_activity(uid, raids):
     return max(cands) if cands else None
 
 
-@bot.tree.command(name="inactive", description="Кто давно не ходил в рейды, не сидел в войсе и не отвечал")
-@app_commands.guild_only()
-@app_commands.rename(days="дней", role="роль")
-@app_commands.describe(days="Сколько дней без активности (по умолчанию 30)", role="Проверять только эту роль")
-async def inactive_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30,
-                       role: discord.Role = None):
-    if not has_access(interaction.user, "check"):
-        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+def inactive_report(guild, days, role=None):
+    """Возвращает (строки, сколько неактивных, всего, новичков, в отпуске, с какой даты есть учёт)."""
     now = time.time()
     raids = raid_log()
     rows, total, new, vac = [], 0, 0, 0
-    for m in interaction.guild.members:
+    for m in guild.members:
         if m.bot or (role is not None and role not in m.roles):
             continue
         total += 1
@@ -6741,6 +6765,19 @@ async def inactive_cmd(interaction: discord.Interaction, days: app_commands.Rang
     foot = f"{len(rows)} из {total} · новичков {new}, в отпуске {vac} не считаются"
     if since:
         foot += f" · учёт войса и игры с {since[8:]}.{since[5:7]}"
+    return lines, foot
+
+
+@bot.tree.command(name="inactive", description="Кто давно не ходил в рейды, не сидел в войсе и не отвечал")
+@app_commands.guild_only()
+@app_commands.rename(days="дней", role="роль")
+@app_commands.describe(days="Сколько дней без активности (по умолчанию из настроек)", role="Проверять только эту роль")
+async def inactive_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = None,
+                       role: discord.Role = None):
+    if not has_access(interaction.user, "check"):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    days = days or cfg("inactive_days")
+    lines, foot = inactive_report(interaction.guild, days, role)
     await send_list(interaction, f"😴 Неактивные {days} дн.", lines, foot)
 
 
@@ -6766,6 +6803,154 @@ async def nickcheck_cmd(interaction: discord.Interaction):
         mark = " ✅" if ver.get(str(m.id), {}).get("s") == "ok" else ""
         lines.append(f"{m.mention} — {why}{mark}")
     await send_list(interaction, "📝 Ники не в формате", lines, f"в порядке: {ok} · требуют внимания: {len(lines)}")
+
+
+class ParamsModal(discord.ui.Modal):
+    def __init__(self, view):
+        super().__init__(title="Сроки и значения по умолчанию")
+        self.view = view
+        mk = lambda label, key: discord.ui.TextInput(label=label, default=str(cfg(key)), max_length=4)
+        self.f = [(mk("Неактивные: дней без активности (1–365)", "inactive_days"), "inactive_days", 1, 365),
+                  (mk("Перекличка: дней на отклик (1–14)", "rollcall_days"), "rollcall_days", 1, 14),
+                  (mk("Автоперекличка: раз в сколько недель (1–12)", "auto_rc_weeks"), "auto_rc_weeks", 1, 12),
+                  (mk("Автоотчёт: раз в сколько дней (1–30)", "auto_rep_days"), "auto_rep_days", 1, 30),
+                  (mk("Хранить статистику, дней (30–1000)", "stats_keep_days"), "stats_keep_days", 30, 1000)]
+        for item, *_ in self.f:
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        vals = {}
+        for item, key, lo, hi in self.f:
+            try:
+                n = int(item.value.strip())
+            except ValueError:
+                return await interaction.response.send_message(f"«{item.label}»: нужно число.", ephemeral=True)
+            if not lo <= n <= hi:
+                return await interaction.response.send_message(f"«{item.label}»: от {lo} до {hi}.", ephemeral=True)
+            vals[key] = n
+        async with lock:
+            data["settings"].update(vals)
+            save()
+        log(f"⚙️ {interaction.user.mention} изменил(а) сроки проверок")
+        await self.view.refresh(interaction)
+
+
+class ParamsView(OwnerView):
+    def __init__(self, owner, guild):
+        super().__init__(owner)
+        self.guild, self.orig = guild, None
+        rs = discord.ui.RoleSelect(row=0, placeholder="Роль для переклички по умолчанию")
+        rs.callback = self.on_role
+        self.add_item(rs)
+        cs = discord.ui.ChannelSelect(row=1, placeholder="Канал автопереклички", channel_types=[discord.ChannelType.text])
+        cs.callback = self.on_channel
+        self.add_item(cs)
+        btns = (("Сроки", "⏱", discord.ButtonStyle.primary, self.on_terms),
+                (("Автоперекличка: выкл" if cfg("auto_rc_on") else "Автоперекличка: вкл"), "📣",
+                 discord.ButtonStyle.danger if cfg("auto_rc_on") else discord.ButtonStyle.success, self.on_rc),
+                (("Автоотчёт: выкл" if cfg("auto_rep_on") else "Автоотчёт: вкл"), "📋",
+                 discord.ButtonStyle.danger if cfg("auto_rep_on") else discord.ButtonStyle.success, self.on_rep),
+                ("Перекличка для всех", "👥", discord.ButtonStyle.secondary, self.on_all))
+        for label, emoji, style, cb in btns:
+            b = discord.ui.Button(label=label, emoji=emoji, style=style, row=2)
+            b.callback = cb
+            self.add_item(b)
+
+    def embed(self):
+        s = data["settings"]
+        role = f"<@&{s['rollcall_role']}>" if s.get("rollcall_role") else "все участники"
+        chan = s.get("auto_rc_channel") or s.get("check_channel")
+        e = discord.Embed(title="⚙️ Параметры проверок", color=discord.Color.blurple())
+        e.add_field(name="Неактивные (/inactive)", value=f"{s['inactive_days']} дн. без активности", inline=True)
+        e.add_field(name="Перекличка (/rollcall)", value=f"{s['rollcall_days']} дн. на отклик\nдля: {role}", inline=True)
+        e.add_field(name="Хранение статистики", value=f"{s['stats_keep_days']} дн.", inline=True)
+        e.add_field(name="Автоперекличка",
+                    value=(f"✅ раз в {s['auto_rc_weeks']} нед. в <#{chan}>" if s["auto_rc_on"] and chan else
+                           "⚠️ включена, но нет канала" if s["auto_rc_on"] else "выключена"), inline=True)
+        e.add_field(name="Автоотчёт о неактивных",
+                    value=(f"✅ раз в {s['auto_rep_days']} дн. в <#{s['check_channel']}>" if s["auto_rep_on"] and s.get("check_channel")
+                           else "⚠️ включён, но не задан канал проверок" if s["auto_rep_on"] else "выключен"), inline=True)
+        e.set_footer(text="Первый запуск автофункций: в течение 10 минут после включения.")
+        return e
+
+    async def refresh(self, interaction):
+        v = ParamsView(self.owner, self.guild)
+        if interaction.type == discord.InteractionType.modal_submit and self.orig is not None:
+            v.orig = self.orig
+            await interaction.response.send_message("✅ Сохранено.", ephemeral=True)
+            try:
+                await self.orig.edit_original_response(embed=v.embed(), view=v)
+            except discord.HTTPException:
+                pass
+        else:
+            v.orig = self.orig
+            await interaction.response.edit_message(embed=v.embed(), view=v, allowed_mentions=discord.AllowedMentions.none())
+
+    async def _set(self, interaction, **kw):
+        async with lock:
+            data["settings"].update(kw)
+            save()
+        log(f"⚙️ {interaction.user.mention} изменил(а) параметры проверок")
+        await self.refresh(interaction)
+
+    async def on_role(self, interaction: discord.Interaction):
+        await self._set(interaction, rollcall_role=interaction.data["values"][0])
+
+    async def on_all(self, interaction: discord.Interaction):
+        await self._set(interaction, rollcall_role=None)
+
+    async def on_channel(self, interaction: discord.Interaction):
+        await self._set(interaction, auto_rc_channel=interaction.data["values"][0])
+
+    async def on_terms(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(ParamsModal(self))
+
+    async def on_rc(self, interaction: discord.Interaction):
+        on = not cfg("auto_rc_on")
+        await self._set(interaction, auto_rc_on=on, auto_rc_last=0)
+
+    async def on_rep(self, interaction: discord.Interaction):
+        on = not cfg("auto_rep_on")
+        await self._set(interaction, auto_rep_on=on, auto_rep_last=0)
+
+
+@tasks.loop(minutes=10)
+async def auto_check_loop():
+    now = time.time()
+    try:
+        g = bot.guilds[0] if bot.guilds else None
+        if g is None:
+            return
+        if cfg("auto_rc_on") and now - cfg("auto_rc_last") >= cfg("auto_rc_weeks") * 7 * 86400 \
+                and not any(not r.get("done") for r in rc_store().values()):
+            cid = cfg("auto_rc_channel") or cfg("check_channel")
+            ch = bot.get_channel(int(cid)) if cid else None
+            if ch is not None:
+                rc = rc_new(g.id, ch.id, g.owner_id, cfg("rollcall_days"), cfg("rollcall_role"))
+                msg = await ch.send(embed=rc_embed(rc), view=RollcallView(), allowed_mentions=discord.AllowedMentions.none())
+                async with lock:
+                    rc_store()[str(msg.id)] = rc
+                    data["settings"]["auto_rc_last"] = int(now)
+                    save()
+        if cfg("auto_rep_on") and now - cfg("auto_rep_last") >= cfg("auto_rep_days") * 86400:
+            cid = cfg("check_channel")
+            ch = bot.get_channel(int(cid)) if cid else None
+            if ch is not None:
+                days = cfg("inactive_days")
+                lines, foot = inactive_report(g, days)
+                shown = lines[:40]
+                e = discord.Embed(title=f"📋 Отчёт: неактивные {days} дн.", color=discord.Color.orange(),
+                                  description="\n".join(l[:150] for l in shown) or "Неактивных нет 🎉")
+                more = f"\nЕщё {len(lines) - 40}: полный список в `/inactive`" if len(lines) > 40 else ""
+                e.set_footer(text=(foot + more.replace("\n", " · "))[:2000])
+                await ch.send(embed=e, allowed_mentions=discord.AllowedMentions.none())
+                async with lock:
+                    data["settings"]["auto_rep_last"] = int(now)
+                    save()
+    except Exception as e:
+        print("Ошибка автопроверок:", e)
 
 
 def member_extra_fields(uid):
