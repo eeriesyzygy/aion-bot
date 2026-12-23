@@ -19,6 +19,7 @@ from discord.ext import commands, tasks
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "bot_data.json"
 MEMBERS_FILE = "members_log.json"     # реестр участников: имена и ники, в том числе тех, кто вышел
+GAME_FILE = "game_log.json"           # время в игре AION 2 по статусу Discord
 VOICE_FILE = "voice_log.json"         # время в голосовых каналах по дням
 VOICE_KEEP_DAYS = 400
 MEMBERS_KEEP_DAYS = 730         # сколько хранить запись о вышедшем (2 года)
@@ -50,7 +51,8 @@ MAX_NICK = 32                   # максимальная длина ника �
 DEFAULT_SETTINGS = {
     "registrar_role": None,     # id роли; None = искать по названию REGISTRAR_ROLE
     "officer_role": None,       # id роли; None = искать по названию OFFICER_ROLE
-    "voice_role": None,         # id роли состава: доступ к /voice (кроме админов и офицеров)
+    "voice_role": None,         # устарело: переносится в /access
+    "check_channel": None,      # канал, куда идут проверки ников и итоги переклички
     "ping_role": None,          # id роли; None = по названию PING_ROLE; "off" = не пинговать
     "tz": "Europe/Moscow",      # часовой пояс, в котором вводится время
     "reminders": [15, 0],       # за сколько минут до начала напоминать (0 = в момент начала)
@@ -223,12 +225,35 @@ def is_officer(member):
     return any(r.name == OFFICER_ROLE for r in member.roles)
 
 
-def can_voice(member):
-    """/voice: админы, офицеры и роль состава, выбранная кнопкой «Доступ» в самой команде."""
+ACCESS_FEATURES = {
+    "voice": ("Голос и игра", "/voice, /game"),
+    "find": ("Поиск участников", "/find"),
+    "check": ("Проверки состава", "/inactive, /rollcall, /nickcheck, проверка ников после /verify"),
+}
+
+
+def acc_store():
+    return data.setdefault("access", {})
+
+
+def acc_get(feature):
+    st = acc_store().setdefault(feature, {"roles": [], "users": []})
+    st.setdefault("roles", [])
+    st.setdefault("users", [])
+    return st
+
+
+def has_access(member, feature):
+    """Админы и офицеры: всегда. Остальные: если их роль или они сами добавлены в /access."""
     if is_officer(member):
         return True
-    rid = cfg("voice_role")
-    return bool(rid) and any(str(r.id) == rid for r in member.roles)
+    st = acc_store().get(feature) or {}
+    if str(member.id) in st.get("users", []):
+        return True
+    ids = set(st.get("roles", []))
+    if feature == "voice" and cfg("voice_role"):
+        ids.add(cfg("voice_role"))
+    return any(str(r.id) in ids for r in getattr(member, "roles", []))
 
 
 def get_ping_role(guild):
@@ -1661,6 +1686,7 @@ def archive_entry(raid):
         "author": raid["author"],
         "size": raid["size"],
         "players": [e["u"] for p in raid["parties"] for l in p["m"].values() for e in l],
+        "cls": {str(e["u"]): role for p in raid["parties"] for role, l in p["m"].items() for e in l},
         "subs": [e["u"] for e in raid["subs"]["list"]],
     }
 
@@ -1779,6 +1805,8 @@ class Bot(commands.Bot):
         intents.members = True  # нужен для /balance, ручного управления составом и ников
         if os.getenv("MESSAGE_CONTENT") == "1":   # чтение текста сообщений (включается в портале и переменной на хостинге)
             intents.message_content = True
+        if os.environ.get("PRESENCE") == "1":
+            intents.presences = True    # нужен для учёта времени в AION 2 (/game)
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
@@ -1787,10 +1815,23 @@ class Bot(commands.Bot):
         load_audit()
         load_members()
         load_voice()
+        load_game()
+        try:
+            vr = data["settings"].get("voice_role")
+            if vr:
+                st = acc_get("voice")
+                if vr not in st["roles"]:
+                    st["roles"].append(vr)
+                data["settings"]["voice_role"] = None
+                save()
+        except Exception as e:
+            print("Не удалось перенести доступ к /voice:", e)
         panel_view = PanelView()
         if panel_view.children:
             self.add_view(panel_view)
         self.add_view(RaidView())
+        self.add_view(VerifyReviewView())
+        self.add_view(RollcallView())
         self.add_view(ClosedView())
         self.add_view(DismissView())
         self.add_view(GiveawayView())
@@ -1809,6 +1850,7 @@ class Bot(commands.Bot):
         struct_loop.start()
         autoclean_loop.start()
         audit_flush_loop.start()
+        rollcall_loop.start()
         giveaway_loop.start()
         birthday_loop.start()
         if old_ver < 2:  # список боссов изменился: обновить панели в каналах
@@ -2579,12 +2621,8 @@ def settings_embed(guild):
     embed = discord.Embed(title="⚙️ Настройки бота", color=discord.Color.blurple())
     embed.add_field(name="Роль регистратора", value=registrar, inline=True)
     embed.add_field(name="Роль офицера (/find, /audit)", value=officer, inline=True)
-    if s.get("voice_role"):
-        role = guild.get_role(int(s["voice_role"]))
-        voice = role.mention if role else "роль удалена, выбери заново"
-    else:
-        voice = "только админы и офицеры"
-    embed.add_field(name="Роль состава (/voice)", value=voice, inline=True)
+    n_acc = sum(len(v.get("roles", [])) + len(v.get("users", [])) for v in acc_store().values())
+    embed.add_field(name="Доступ к командам (/access)", value=f"добавлено ролей и людей: {n_acc}", inline=True)
     embed.add_field(name="Роль для пинга сборов", value=ping, inline=True)
     embed.add_field(name="Канал журнала", value=channel, inline=True)
     embed.add_field(name="Часовой пояс", value=f"{s['tz']} (сейчас {now_dt().strftime('%H:%M')})", inline=True)
@@ -5561,6 +5599,7 @@ async def audit_flush_loop():
     try:
         voice_accrue_all()
         flush_voice()
+        flush_game()
     except Exception as e:
         print("Не удалось сохранить статистику голоса:", e)
 
@@ -5768,6 +5807,8 @@ def member_card(guild, uid, rec):
     elif rl is not None or now_in:
         embed.add_field(name="Роли" if now_in else "Роли на момент выхода", value="нет", inline=False)
     embed.add_field(name="Впервые замечен(а)", value=f"<t:{rec['first']}:f>", inline=True)
+    for name, value in member_extra_fields(uid):
+        embed.add_field(name=name, value=value[:1000], inline=False)
     labels = {"nick": "ник", "gn": "имя", "un": "логин"}
     hist = [f"<t:{h['t']}:d> {labels[h['k']]}: {h['v']}" for h in rec["hist"]][-12:]
     embed.add_field(name="История имён", value="\n".join(hist)[:1000] or "—", inline=False)
@@ -5815,7 +5856,7 @@ def find_embed(guild, query, results):
 @app_commands.rename(query="запрос")
 @app_commands.describe(query="Ник, имя, логин или ID (часть слова подойдёт)")
 async def find_cmd(interaction: discord.Interaction, query: str):
-    if not is_officer(interaction.user):
+    if not has_access(interaction.user, "find"):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     results = members_find(query)
     await interaction.response.send_message(
@@ -5826,6 +5867,9 @@ async def find_cmd(interaction: discord.Interaction, query: str):
 # ---------------- Статистика голосовых каналов ----------------
 _voice = {}         # "ГГГГ-ММ-ДД" -> id участника -> {id канала: секунды}
 _voice_dirty = False
+_game = {}          # то же для времени в игре: день -> id участника -> {"g": секунды}
+_game_dirty = False
+_gs = {}            # id участника -> с какого момента идёт игра
 _vs = {}            # id участника -> [с какого момента считаем, id канала]
 VOICE_PERIODS = {"day": ("День", 1), "week": ("Неделя", 7), "month": ("Месяц", 30), "year": ("Год", 365)}
 VOICE_PAGE = 20
@@ -5857,18 +5901,23 @@ def flush_voice():
     _voice_dirty = False
 
 
-def voice_add(uid, chid, t0, t1):
+def voice_add(uid, chid, t0, t1, store=None):
     """Добавляет время t0..t1 по дням (по часовому поясу сервера), деля по полуночи."""
-    global _voice_dirty
+    global _voice_dirty, _game_dirty
+    if store is None:
+        store = _voice
     tz = get_tz()
     while t1 - t0 > 0.01:
         d0 = datetime.fromtimestamp(t0, tz)
         mid = (d0 + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
         nxt = min(t1, mid)
-        b = _voice.setdefault(d0.strftime("%Y-%m-%d"), {}).setdefault(str(uid), {})
+        b = store.setdefault(d0.strftime("%Y-%m-%d"), {}).setdefault(str(uid), {})
         b[str(chid)] = round(b.get(str(chid), 0) + (nxt - t0), 1)
         t0 = nxt
-        _voice_dirty = True
+        if store is _game:
+            _game_dirty = True
+        else:
+            _voice_dirty = True
 
 
 def voice_accrue(uid, now=None):
@@ -5883,6 +5932,9 @@ def voice_accrue_all():
     now = time.time()
     for uid in list(_vs):
         voice_accrue(uid, now)
+    for uid, t0 in list(_gs.items()):
+        voice_add(uid, "g", t0, now, _game)
+        _gs[uid] = now
 
 
 def voice_move(member, channel):
@@ -5932,12 +5984,14 @@ def voice_days(days):
     return [(t - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(days)]
 
 
-def voice_totals(days):
+def voice_totals(days, store=None):
     """id участника -> {'total': секунды, 'ch': {id канала: секунды}, 'days': число дней в войсе}"""
     voice_accrue_all()
+    if store is None:
+        store = _voice
     out = {}
     for d in voice_days(days):
-        for uid, chs in _voice.get(d, {}).items():
+        for uid, chs in store.get(d, {}).items():
             r = out.setdefault(uid, {"total": 0.0, "ch": {}, "days": 0})
             day_sum = sum(chs.values())
             if day_sum <= 0:
@@ -5964,16 +6018,16 @@ def voice_name(guild, uid):
     return f"🔴 {member_label(rec)} (вышел(ла))" if rec else f"🔴 вышел(ла) `{uid}`"
 
 
-def voice_ranking(days):
-    tot = voice_totals(days)
+def voice_ranking(days, store=None):
+    tot = voice_totals(days, store)
     return sorted(((u, r["total"]) for u, r in tot.items() if r["total"] >= 1), key=lambda x: -x[1])
 
 
 class VoiceView(OwnerView):
-    def __init__(self, owner, guild, period="day", page=0, admin=False):
+    def __init__(self, owner, guild, period="day", page=0, admin=False, kind="voice"):
         super().__init__(owner)
-        self.guild, self.period, self.admin = guild, period, admin
-        self.rows = voice_ranking(VOICE_PERIODS[period][1])
+        self.guild, self.period, self.admin, self.kind = guild, period, admin, kind
+        self.rows = voice_ranking(VOICE_PERIODS[period][1], _game if kind == "game" else None)
         self.pages = max(1, -(-len(self.rows) // VOICE_PAGE))
         self.page = min(page, self.pages - 1)
         for key, (label, _d) in VOICE_PERIODS.items():
@@ -5995,21 +6049,19 @@ class VoiceView(OwnerView):
     async def _access_cb(self, interaction: discord.Interaction):
         if not is_admin(interaction.user):
             return await interaction.response.send_message("Нет прав.", ephemeral=True)
-        rid = cfg("voice_role")
-        role = self.guild.get_role(int(rid)) if rid else None
-        await interaction.response.send_message(
-            f"Кто может пользоваться `/voice`, кроме админов и офицеров.\nСейчас: {role.mention if role else 'никто'}",
-            view=VoiceAccessView(), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        v = AccessView(interaction.user.id, self.guild, "voice")
+        await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True,
+                                                allowed_mentions=discord.AllowedMentions.none())
 
     def _period_cb(self, key):
         async def cb(interaction: discord.Interaction):
-            v = VoiceView(self.owner, self.guild, key, 0, self.admin)
+            v = VoiceView(self.owner, self.guild, key, 0, self.admin, self.kind)
             await interaction.response.edit_message(embed=v.embed(), view=v)
         return cb
 
     def _page_cb(self, delta):
         async def cb(interaction: discord.Interaction):
-            v = VoiceView(self.owner, self.guild, self.period, self.page + delta, self.admin)
+            v = VoiceView(self.owner, self.guild, self.period, self.page + delta, self.admin, self.kind)
             await interaction.response.edit_message(embed=v.embed(), view=v)
         return cb
 
@@ -6022,66 +6074,41 @@ class VoiceView(OwnerView):
             lines.append(f"{medals.get(i, f'`{i}.`')} {voice_name(self.guild, uid)} — **{fmt_dur(sec)}**")
         desc = "\n".join(lines) or "За этот период в голосовых каналах никого не было."
         span = {1: "сегодня", 7: "последние 7 дней", 30: "последние 30 дней", 365: "последние 365 дней"}[days]
-        e = discord.Embed(title=f"🎙 Голосовые каналы: {label.lower()}", description=desc, color=discord.Color.blurple())
+        title = f"🎮 Время в AION 2: {label.lower()}" if self.kind == "game" else f"🎙 Голосовые каналы: {label.lower()}"
+        e = discord.Embed(title=title, description=desc, color=discord.Color.blurple())
         total = sum(sec for _u, sec in self.rows)
         foot = f"{span} · людей: {len(self.rows)} · всего: {fmt_dur(total)}"
         if self.pages > 1:
             foot += f" · стр. {self.page + 1}/{self.pages}"
         afk = self.guild.afk_channel
-        if afk:
+        if afk and self.kind != "game":
             foot += f" · канал «{afk.name}» не считается"
         e.set_footer(text=foot[:2000])
         return e
 
 
-class VoiceAccessView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=300)
-        sel = discord.ui.RoleSelect(placeholder="Роль состава", row=0)
-        sel.callback = self.on_pick
-        self.add_item(sel)
-        off = discord.ui.Button(label="Убрать доступ", emoji="🚫", row=1, style=discord.ButtonStyle.danger)
-        off.callback = self.on_off
-        self.add_item(off)
-
-    async def on_pick(self, interaction: discord.Interaction):
-        if not is_admin(interaction.user):
-            return await interaction.response.send_message("Нет прав.", ephemeral=True)
-        rid = interaction.data["values"][0]
-        async with lock:
-            data["settings"]["voice_role"] = rid
-            save()
-        log(f"⚙️ {interaction.user.mention} дал(а) доступ к /voice роли <@&{rid}>")
-        await interaction.response.edit_message(content=f"✅ Теперь `/voice` доступна роли <@&{rid}>.", view=None,
-                                                allowed_mentions=discord.AllowedMentions.none())
-
-    async def on_off(self, interaction: discord.Interaction):
-        if not is_admin(interaction.user):
-            return await interaction.response.send_message("Нет прав.", ephemeral=True)
-        async with lock:
-            data["settings"]["voice_role"] = None
-            save()
-        log(f"⚙️ {interaction.user.mention} убрал(а) доступ к /voice у роли состава")
-        await interaction.response.edit_message(content="✅ Доступ убран: `/voice` только для админов и офицеров.", view=None)
-
-
-def voice_card(guild, user):
+def voice_card(guild, user, kind="voice"):
+    store = _game if kind == "game" else None
     uid = str(user.id)
-    e = discord.Embed(title=f"🎙 Голос: {getattr(user, 'display_name', None) or user.name}",
+    e = discord.Embed(title=f"{'🎮 Игра' if kind == 'game' else '🎙 Голос'}: {getattr(user, 'display_name', None) or user.name}",
                       description=f"<@{uid}>" + ("" if guild.get_member(user.id) else " · 🔴 не на сервере"),
                       color=discord.Color.blurple())
     for key, (label, d) in VOICE_PERIODS.items():
-        r = voice_totals(d).get(uid)
+        r = voice_totals(d, store).get(uid)
         e.add_field(name=label, value=fmt_dur(r["total"]) if r else "0", inline=True)
-    r = voice_totals(30).get(uid)
-    if r:
+    r = voice_totals(30, store).get(uid)
+    if r and kind == "game":
+        e.add_field(name="Дней в игре за 30 дней", value=str(r["days"]), inline=True)
+    elif r:
         e.add_field(name="Дней в войсе за 30 дней", value=str(r["days"]), inline=True)
         top = sorted(r["ch"].items(), key=lambda x: -x[1])[:5]
         txt = "\n".join(f"{(guild.get_channel(int(c)).mention if guild.get_channel(int(c)) else '`удалённый канал`')} — {fmt_dur(sec)}"
                         for c, sec in top)
         e.add_field(name="Любимые каналы (30 дней)", value=txt, inline=False)
-    if uid in _vs:
-        ch = guild.get_channel(_vs[uid][1])
+    if kind == "game" and int(uid) in _gs:
+        e.add_field(name="Сейчас", value="🟢 играет в AION 2", inline=False)
+    if kind != "game" and user.id in _vs:
+        ch = guild.get_channel(_vs[user.id][1])
         e.add_field(name="Сейчас", value=f"в канале {ch.mention}" if ch else "в войсе", inline=False)
     e.set_footer(text="Статистика ведётся с момента включения этой функции")
     return e
@@ -6092,7 +6119,7 @@ def voice_card(guild, user):
 @app_commands.rename(user="участник")
 @app_commands.describe(user="Показать статистику одного человека (без него: общий рейтинг всех)")
 async def voice_cmd(interaction: discord.Interaction, user: discord.User = None):
-    if not can_voice(interaction.user):
+    if not has_access(interaction.user, "voice"):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     none = discord.AllowedMentions.none()
     if user is not None:
@@ -6100,6 +6127,680 @@ async def voice_cmd(interaction: discord.Interaction, user: discord.User = None)
                                                        allowed_mentions=none)
     v = VoiceView(interaction.user.id, interaction.guild, admin=is_admin(interaction.user))
     await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True, allowed_mentions=none)
+
+
+# ---------------- Время в игре (статус Discord «Играет в AION 2») ----------------
+_AION_RE = re.compile(r"aion\s*2|aion2", re.I)
+
+
+def load_game():
+    global _game
+    _game = {}
+    if os.path.exists(GAME_FILE):
+        try:
+            with open(GAME_FILE, encoding="utf-8") as f:
+                _game = json.load(f)
+        except Exception as e:
+            print("Не удалось прочитать статистику игры:", e)
+            _game = {}
+
+
+def flush_game():
+    global _game_dirty
+    if not _game_dirty:
+        return
+    cut = (now_dt() - timedelta(days=VOICE_KEEP_DAYS)).strftime("%Y-%m-%d")
+    for k in [k for k in _game if k < cut]:
+        del _game[k]
+    tmp = GAME_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(_game, f, ensure_ascii=False)
+    os.replace(tmp, GAME_FILE)
+    _game_dirty = False
+
+
+def is_playing_aion(member):
+    if member.status == discord.Status.offline:
+        return False
+    for a in getattr(member, "activities", None) or ():
+        if getattr(a, "type", None) == discord.ActivityType.playing and _AION_RE.search(getattr(a, "name", "") or ""):
+            return True
+    return False
+
+
+def game_move(member, playing):
+    if member.bot:
+        return
+    now = time.time()
+    t0 = _gs.get(member.id)
+    if t0 is not None:
+        voice_add(member.id, "g", t0, now, _game)
+    if playing:
+        _gs[member.id] = now
+    else:
+        _gs.pop(member.id, None)
+
+
+def game_start_sessions():
+    if not bot.intents.presences:
+        return
+    now = time.time()
+    for g in bot.guilds:
+        for m in g.members:
+            if not m.bot and m.id not in _gs and is_playing_aion(m):
+                _gs[m.id] = now
+
+
+@bot.listen("on_presence_update")
+async def game_presence_listener(before, after):
+    try:
+        was, now = is_playing_aion(before), is_playing_aion(after)
+        if was != now:
+            game_move(after, now)
+    except Exception as e:
+        print("Ошибка статистики игры:", e)
+
+
+def last_day_ts(store, uid):
+    """Метка времени (середина последнего дня), когда у участника было время в этом хранилище."""
+    uid = str(uid)
+    for d in sorted(store, reverse=True):
+        if sum((store[d].get(uid) or {}).values()) > 0:
+            try:
+                return int(datetime.strptime(d, "%Y-%m-%d").replace(hour=12, tzinfo=get_tz()).timestamp())
+            except Exception:
+                return None
+    return None
+
+
+@bot.tree.command(name="game", description="Время в AION 2 по статусу Discord: день, неделя, месяц, год")
+@app_commands.guild_only()
+@app_commands.rename(user="участник")
+@app_commands.describe(user="Показать одного человека (без него: рейтинг всех)")
+async def game_cmd(interaction: discord.Interaction, user: discord.User = None):
+    if not has_access(interaction.user, "voice"):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    if not bot.intents.presences:
+        return await interaction.response.send_message(
+            "Учёт игры выключен. Чтобы его включить: в Developer Portal включи **Presence Intent**, "
+            "на хостинге добавь переменную `PRESENCE` со значением `1` и перезапусти бота. "
+            "Учитывается только тот, у кого в Discord включён показ игры в статусе.", ephemeral=True)
+    none = discord.AllowedMentions.none()
+    if user is not None:
+        return await interaction.response.send_message(embed=voice_card(interaction.guild, user, "game"),
+                                                       ephemeral=True, allowed_mentions=none)
+    v = VoiceView(interaction.user.id, interaction.guild, admin=False, kind="game")
+    await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True, allowed_mentions=none)
+
+
+# ---------------- Доступ к командам: роли и конкретные люди ----------------
+class CheckChannelView(OwnerView):
+    def __init__(self, owner):
+        super().__init__(owner, timeout=300)
+        sel = discord.ui.ChannelSelect(placeholder="Канал для проверок и итогов", channel_types=[discord.ChannelType.text])
+        sel.callback = self.on_pick
+        self.add_item(sel)
+
+    async def on_pick(self, interaction: discord.Interaction):
+        cid = interaction.data["values"][0]
+        async with lock:
+            data["settings"]["check_channel"] = cid
+            save()
+        log(f"⚙️ {interaction.user.mention} задал(а) канал проверок <#{cid}>")
+        await interaction.response.edit_message(content=f"✅ Канал проверок: <#{cid}>", view=None)
+
+
+class AccessView(OwnerView):
+    def __init__(self, owner, guild, feature="voice"):
+        super().__init__(owner)
+        self.guild, self.feature = guild, feature
+        st = acc_get(feature)
+        sel = discord.ui.Select(row=0, placeholder="Что настраиваем", options=[
+            discord.SelectOption(label=name, value=key, description=cmds[:100], default=(key == feature))
+            for key, (name, cmds) in ACCESS_FEATURES.items()])
+        sel.callback = self.on_feature
+        self.add_item(sel)
+        roles = discord.ui.RoleSelect(row=1, placeholder="Добавить роли", min_values=1, max_values=10)
+        roles.callback = self.on_roles
+        self.add_item(roles)
+        users = discord.ui.UserSelect(row=2, placeholder="Добавить людей", min_values=1, max_values=10)
+        users.callback = self.on_users
+        self.add_item(users)
+        opts = []
+        for rid in st["roles"]:
+            r = guild.get_role(int(rid))
+            opts.append(discord.SelectOption(label=("Роль: " + (r.name if r else "удалена"))[:100], value="r:" + rid))
+        for uid in st["users"]:
+            m = guild.get_member(int(uid))
+            opts.append(discord.SelectOption(label=("Человек: " + (m.display_name if m else uid))[:100], value="u:" + uid))
+        if opts:
+            rm = discord.ui.Select(row=3, placeholder="Убрать из списка…", options=opts[:25], min_values=1,
+                                   max_values=min(len(opts), 25))
+            rm.callback = self.on_remove
+            self.add_item(rm)
+        ch = discord.ui.Button(label="Канал проверок", emoji="📣", row=4, style=discord.ButtonStyle.secondary)
+        ch.callback = self.on_channel
+        self.add_item(ch)
+        clr = discord.ui.Button(label="Очистить список", emoji="🧹", row=4, style=discord.ButtonStyle.danger,
+                                disabled=not (st["roles"] or st["users"]))
+        clr.callback = self.on_clear
+        self.add_item(clr)
+
+    def embed(self):
+        name, cmds = ACCESS_FEATURES[self.feature]
+        st = acc_get(self.feature)
+        e = discord.Embed(title=f"🔑 Доступ: {name}", color=discord.Color.blurple(),
+                          description=f"Команды: {cmds}\nАдмины и офицеры имеют доступ всегда.")
+        e.add_field(name="Роли", value=" ".join(f"<@&{r}>" for r in st["roles"]) or "—", inline=False)
+        e.add_field(name="Люди", value=" ".join(f"<@{u}>" for u in st["users"]) or "—", inline=False)
+        cc = cfg("check_channel")
+        e.add_field(name="Канал проверок", value=f"<#{cc}>" if cc else "не задан (нужен для /verify)", inline=False)
+        return e
+
+    async def _refresh(self, interaction, feature=None):
+        v = AccessView(self.owner, self.guild, feature or self.feature)
+        await interaction.response.edit_message(embed=v.embed(), view=v, allowed_mentions=discord.AllowedMentions.none())
+
+    async def on_feature(self, interaction: discord.Interaction):
+        await self._refresh(interaction, interaction.data["values"][0])
+
+    async def _add(self, interaction, kind):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        async with lock:
+            st = acc_get(self.feature)
+            for v in interaction.data["values"]:
+                if v not in st[kind]:
+                    st[kind].append(v)
+            save()
+        log(f"⚙️ {interaction.user.mention} расширил(а) доступ «{ACCESS_FEATURES[self.feature][0]}»")
+        await self._refresh(interaction)
+
+    async def on_roles(self, interaction: discord.Interaction):
+        await self._add(interaction, "roles")
+
+    async def on_users(self, interaction: discord.Interaction):
+        await self._add(interaction, "users")
+
+    async def on_remove(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        async with lock:
+            st = acc_get(self.feature)
+            for v in interaction.data["values"]:
+                kind, _, i = v.partition(":")
+                lst = st["roles" if kind == "r" else "users"]
+                if i in lst:
+                    lst.remove(i)
+            save()
+        log(f"⚙️ {interaction.user.mention} сузил(а) доступ «{ACCESS_FEATURES[self.feature][0]}»")
+        await self._refresh(interaction)
+
+    async def on_clear(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        async with lock:
+            st = acc_get(self.feature)
+            st["roles"], st["users"] = [], []
+            if self.feature == "voice":
+                data["settings"]["voice_role"] = None
+            save()
+        log(f"⚙️ {interaction.user.mention} очистил(а) доступ «{ACCESS_FEATURES[self.feature][0]}»")
+        await self._refresh(interaction)
+
+    async def on_channel(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        await interaction.response.send_message("Куда присылать заявки на проверку ников и итоги переклички:",
+                                                view=CheckChannelView(interaction.user.id), ephemeral=True)
+
+
+@bot.tree.command(name="access", description="Кто ещё может пользоваться командами проверки: роли и конкретные люди")
+@app_commands.default_permissions(administrator=True)
+@app_commands.guild_only()
+async def access_cmd(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    v = AccessView(interaction.user.id, interaction.guild)
+    await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------------- Общий постраничный список ----------------
+class ListView(OwnerView):
+    PER = 25
+
+    def __init__(self, owner, title, lines, footer="", page=0, color=None):
+        super().__init__(owner)
+        self.title, self.lines, self.footer, self.color = title, lines, footer, color
+        self.pages = max(1, -(-len(lines) // self.PER))
+        self.page = min(page, self.pages - 1)
+        if self.pages > 1:
+            for text, delta in (("◀", -1), ("▶", 1)):
+                b = discord.ui.Button(label=text, style=discord.ButtonStyle.secondary,
+                                      disabled=not (0 <= self.page + delta < self.pages))
+                b.callback = self._cb(delta)
+                self.add_item(b)
+
+    def _cb(self, delta):
+        async def cb(interaction: discord.Interaction):
+            v = ListView(self.owner, self.title, self.lines, self.footer, self.page + delta, self.color)
+            await interaction.response.edit_message(embed=v.embed(), view=v, allowed_mentions=discord.AllowedMentions.none())
+        return cb
+
+    def embed(self):
+        chunk = self.lines[self.page * self.PER:(self.page + 1) * self.PER]
+        e = discord.Embed(title=self.title, description="\n".join(l[:150] for l in chunk) or "Список пуст.",
+                          color=self.color or discord.Color.blurple())
+        foot = self.footer + (f" · стр. {self.page + 1}/{self.pages}" if self.pages > 1 else "")
+        if foot.strip():
+            e.set_footer(text=foot.strip(" ·")[:2000])
+        return e
+
+
+async def send_list(interaction, title, lines, footer=""):
+    v = ListView(interaction.user.id, title, lines, footer)
+    await interaction.response.send_message(embed=v.embed(), view=v, ephemeral=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+
+
+# ---------------- Рейды: кто и когда ходил ----------------
+def raid_log():
+    """id участника -> список (время рейда, роль/класс или None). Берёт архив и прошедшие сборы."""
+    out = {}
+    now = time.time()
+    for a in data.get("archive", []):
+        cl = a.get("cls", {})
+        for u in a.get("players", []):
+            out.setdefault(str(u), []).append((a["ts"], cl.get(str(u))))
+    for r in data.get("raids", {}).values():
+        if r["ts"] > now:
+            continue
+        for p in r["parties"]:
+            for role, lst in p["m"].items():
+                for e in lst:
+                    out.setdefault(str(e["u"]), []).append((r["ts"], role))
+    return out
+
+
+# ---------------- Подтверждение ника в игре (/verify) ----------------
+def vf_store():
+    v = data.setdefault("verify", {})
+    v.setdefault("u", {})
+    v.setdefault("rv", {})
+    return v
+
+
+class VerifyModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Подтверждение ника в игре")
+        self.nick = discord.ui.TextInput(custom_id="nick", max_length=40, placeholder="Как зовут персонажа в AION 2")
+        self.cls = discord.ui.TextInput(custom_id="cls", required=False, max_length=30, placeholder="Например: Заклинатель")
+        self.srv = discord.ui.TextInput(custom_id="srv", required=False, max_length=40, placeholder="Регион и сервер")
+        self.shot = discord.ui.FileUpload(custom_id="shot", min_values=1, max_values=1)
+        self.add_item(discord.ui.Label(text="Ник персонажа", component=self.nick))
+        self.add_item(discord.ui.Label(text="Класс", component=self.cls))
+        self.add_item(discord.ui.Label(text="Сервер", component=self.srv))
+        self.add_item(discord.ui.Label(text="Скриншот персонажа", component=self.shot,
+                                       description="Окно персонажа с ником и классом"))
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        cc = cfg("check_channel")
+        ch = bot.get_channel(int(cc)) if cc else None
+        if ch is None:
+            return await interaction.followup.send("Канал проверок не настроен. Сообщи администрации.", ephemeral=True)
+        uid = str(interaction.user.id)
+        cur = vf_store()["u"].get(uid)
+        if cur and cur.get("s") == "pending":
+            return await interaction.followup.send("Твоя заявка уже на проверке ⏳", ephemeral=True)
+        a = self.shot.values[0] if self.shot.values else None
+        ext = os.path.splitext(a.filename)[1].lower() if a else ""
+        if not a or ext not in GW_IMAGE_EXT or (a.content_type and not a.content_type.startswith("image/")) \
+                or a.size > GW_MAX_FILE:
+            return await interaction.followup.send(
+                "Нужна картинка (png, jpg, webp, gif) до 8 МБ.", ephemeral=True)
+        try:
+            f = await a.to_file(filename=f"character{ext}")
+        except discord.HTTPException:
+            return await interaction.followup.send("Не удалось загрузить файл, попробуй ещё раз.", ephemeral=True)
+        nick, cls, srv = self.nick.value.strip(), self.cls.value.strip(), self.srv.value.strip()
+        e = discord.Embed(title="🎮 Подтверждение ника", color=discord.Color.orange(),
+                          description=f"{interaction.user.mention} · ник на сервере: {interaction.user.display_name}")
+        e.add_field(name="Ник в игре", value=nick, inline=True)
+        e.add_field(name="Класс", value=cls or "—", inline=True)
+        e.add_field(name="Сервер", value=srv or "—", inline=True)
+        e.set_image(url=f"attachment://{f.filename}")
+        try:
+            msg = await ch.send(embed=e, file=f, view=VerifyReviewView(),
+                                allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            return await interaction.followup.send("Не удалось отправить заявку. Сообщи администрации.", ephemeral=True)
+        async with lock:
+            st = vf_store()
+            st["u"][uid] = {"s": "pending", "nick": nick, "cls": cls, "srv": srv, "at": int(time.time()), "rv": msg.id}
+            st["rv"][str(msg.id)] = uid
+            save()
+        await interaction.followup.send("📨 Заявка отправлена. Результат придёт в личные сообщения.", ephemeral=True)
+
+
+async def vf_decide(interaction, ok, reason=""):
+    msg = interaction.message
+    uid_s = vf_store()["rv"].get(str(msg.id))
+    if uid_s and uid_s == str(interaction.user.id) and not is_admin(interaction.user):
+        return await interaction.response.send_message(
+            "Свою заявку проверять нельзя: её рассмотрит другой модератор.", ephemeral=True)
+    async with lock:
+        st = vf_store()
+        uid_s = st["rv"].pop(str(msg.id), None)
+        rec = st["u"].get(uid_s) if uid_s else None
+        if not rec or rec.get("rv") != msg.id:
+            problem = "Заявка уже не актуальна."
+        else:
+            problem = None
+            rec["s"] = "ok" if ok else "rejected"
+            rec["by"] = interaction.user.id
+            rec["done"] = int(time.time())
+            rec.pop("rv", None)
+        save()
+    if problem:
+        await interaction.response.edit_message(view=None)
+        return await interaction.followup.send(problem, ephemeral=True)
+    embed = msg.embeds[0] if msg.embeds else discord.Embed()
+    embed.color = discord.Color.green() if ok else discord.Color.red()
+    verdict = ("✅ Подтверждён" if ok else "❌ Отклонён") + f" — {interaction.user.mention}"
+    if reason:
+        verdict += f"\nПричина: {reason}"
+    embed.add_field(name="Результат", value=verdict, inline=False)
+    await interaction.response.edit_message(embed=embed, view=None, allowed_mentions=discord.AllowedMentions.none())
+    try:
+        user = bot.get_user(int(uid_s)) or await bot.fetch_user(int(uid_s))
+        if ok:
+            await user.send(f"✅ Твой ник **{rec['nick']}** в игре подтверждён. Спасибо!")
+        else:
+            await user.send("❌ Заявку на подтверждение ника отклонили." + (f"\nПричина: {reason}" if reason else "")
+                            + "\nМожно подать новую: команда `/verify`.")
+    except discord.HTTPException:
+        pass
+    log(f"{'✅' if ok else '❌'} {interaction.user.mention} {'подтвердил(а)' if ok else 'отклонил(а)'} ник <@{uid_s}>")
+
+
+class VerifyRejectModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Отклонить заявку")
+        self.reason = discord.ui.TextInput(label="Причина (необязательно)", required=False, max_length=200)
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await vf_decide(interaction, False, self.reason.value.strip())
+
+
+class VerifyReviewView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Подтвердить", style=discord.ButtonStyle.success, emoji="✅", custom_id="vf:ok")
+    async def accept(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not has_access(interaction.user, "check"):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        await vf_decide(interaction, True)
+
+    @discord.ui.button(label="Отклонить", style=discord.ButtonStyle.danger, emoji="❌", custom_id="vf:no")
+    async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not has_access(interaction.user, "check"):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        uid_s = vf_store()["rv"].get(str(interaction.message.id))
+        if uid_s and uid_s == str(interaction.user.id) and not is_admin(interaction.user):
+            return await interaction.response.send_message("Свою заявку проверять нельзя.", ephemeral=True)
+        await interaction.response.send_modal(VerifyRejectModal())
+
+
+@bot.tree.command(name="verify", description="Подтвердить свой ник в AION 2 скриншотом персонажа")
+@app_commands.guild_only()
+async def verify_cmd(interaction: discord.Interaction):
+    cur = vf_store()["u"].get(str(interaction.user.id))
+    if cur and cur.get("s") == "pending":
+        return await interaction.response.send_message("Твоя заявка уже на проверке ⏳", ephemeral=True)
+    if not cfg("check_channel"):
+        return await interaction.response.send_message("Проверка ников пока не настроена. Сообщи администрации.", ephemeral=True)
+    await interaction.response.send_modal(VerifyModal())
+
+
+# ---------------- Перекличка ----------------
+def rc_store():
+    return data.setdefault("rollcalls", {})
+
+
+def rc_embed(rc):
+    done = rc.get("done")
+    e = discord.Embed(title="📣 Перекличка" + (" завершена" if done else ""),
+                      color=discord.Color.greyple() if done else discord.Color.gold())
+    who = f"для роли <@&{rc['role']}>" if rc.get("role") else "для всех участников"
+    e.description = (f"Нажми «Я играю», если ты ещё с нами и играешь в AION 2.\n{who}\n"
+                     + ("" if done else f"Принимаем до <t:{rc['end']}:f> (<t:{rc['end']}:R>)"))
+    e.set_footer(text=f"Откликнулось: {len(rc['answers'])}")
+    return e
+
+
+async def rc_finish(mid, force_by=None):
+    """Закрывает перекличку и присылает список тех, кто не откликнулся."""
+    async with lock:
+        rc = rc_store().get(str(mid))
+        if not rc or rc.get("done"):
+            return False
+        rc["done"] = int(time.time())
+        save()
+    g = bot.get_guild(rc["guild"])
+    ch = bot.get_channel(rc["ch"])
+    if ch is not None:
+        try:
+            await ch.get_partial_message(int(mid)).edit(embed=rc_embed(rc), view=None)
+        except discord.HTTPException:
+            pass
+    if g is None:
+        return True
+    role = g.get_role(int(rc["role"])) if rc.get("role") else None
+    expected = [m for m in g.members if not m.bot and (role is None or role in m.roles)]
+    missing = [m for m in expected if str(m.id) not in rc["answers"]]
+    missing.sort(key=lambda m: m.display_name.lower())
+    head = (f"📣 Итог переклички: откликнулось {len(expected) - len(missing)} из {len(expected)}"
+            + (f" (роль {role.name})" if role else ""))
+    lines = [f"{m.mention} · {short(m.display_name, 30)}" for m in missing] or ["Откликнулись все 🎉"]
+    chunks = [lines[i:i + 40] for i in range(0, len(lines), 40)]
+    cc = cfg("check_channel")
+    dest = bot.get_channel(int(cc)) if cc else None
+    targets = []
+    if dest is not None:
+        targets.append(dest)
+    else:
+        try:
+            targets.append(bot.get_user(rc["by"]) or await bot.fetch_user(rc["by"]))
+        except discord.HTTPException:
+            pass
+    for t in targets:
+        for i, c in enumerate(chunks):
+            em = discord.Embed(title=head if i == 0 else head + " (продолжение)", description="\n".join(c),
+                               color=discord.Color.gold())
+            if i == 0 and missing:
+                em.set_footer(text=f"Не откликнулись: {len(missing)}")
+            try:
+                await t.send(embed=em, allowed_mentions=discord.AllowedMentions.none())
+            except discord.HTTPException:
+                break
+    return True
+
+
+class RollcallView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Я играю", style=discord.ButtonStyle.success, emoji="✋", custom_id="rc:yes")
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rc = rc_store().get(str(interaction.message.id))
+        if not rc or rc.get("done"):
+            return await interaction.response.send_message("Перекличка завершена.", ephemeral=True)
+        if rc.get("role") and not any(str(r.id) == rc["role"] for r in interaction.user.roles):
+            return await interaction.response.send_message("Эта перекличка не для твоей роли.", ephemeral=True)
+        async with lock:
+            ts = int(time.time())
+            rc["answers"][str(interaction.user.id)] = ts
+            data.setdefault("alive", {})[str(interaction.user.id)] = ts
+            save()
+        await interaction.response.edit_message(embed=rc_embed(rc))
+
+    @discord.ui.button(label="Итог сейчас", style=discord.ButtonStyle.secondary, emoji="🏁", custom_id="rc:end")
+    async def end(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not has_access(interaction.user, "check"):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        await interaction.response.send_message("Подвожу итог…", ephemeral=True)
+        await rc_finish(interaction.message.id)
+
+
+@tasks.loop(minutes=1)
+async def rollcall_loop():
+    now = time.time()
+    for mid, rc in list(rc_store().items()):
+        try:
+            if not rc.get("done") and rc["end"] <= now:
+                await rc_finish(mid)
+            elif rc.get("done") and rc["done"] + 30 * 86400 < now:
+                rc_store().pop(mid, None)
+        except Exception as e:
+            print("Ошибка переклички:", e)
+
+
+@bot.tree.command(name="rollcall", description="Перекличка: кто ещё играет. Бот покажет, кто не откликнулся")
+@app_commands.guild_only()
+@app_commands.rename(days="дней", role="роль")
+@app_commands.describe(days="Сколько дней принимать отклики (1–14)", role="Только для этой роли (без неё: для всех)")
+async def rollcall_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 14] = 3,
+                       role: discord.Role = None):
+    if not has_access(interaction.user, "check"):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    rc = {"guild": interaction.guild_id, "ch": interaction.channel_id, "by": interaction.user.id,
+          "end": int(time.time()) + days * 86400, "role": str(role.id) if role else None, "answers": {}, "done": None}
+    await interaction.response.send_message(embed=rc_embed(rc), view=RollcallView(),
+                                            allowed_mentions=discord.AllowedMentions.none())
+    msg = await interaction.original_response()
+    async with lock:
+        rc_store()[str(msg.id)] = rc
+        save()
+    log(f"📣 {interaction.user.mention} запустил(а) перекличку на {days} дн.")
+
+
+# ---------------- Неактивные и проверка ников ----------------
+def last_activity(uid, raids):
+    cands = []
+    r = raids.get(uid)
+    if r:
+        cands.append((max(t for t, _ in r), "рейд"))
+    for store, label in ((_voice, "войс"), (_game, "игра")):
+        t = last_day_ts(store, uid)
+        if t:
+            cands.append((t, label))
+    a = data.get("alive", {}).get(uid)
+    if a:
+        cands.append((a, "перекличка"))
+    v = vf_store()["u"].get(uid)
+    if v and v.get("s") == "ok" and v.get("done"):
+        cands.append((v["done"], "подтверждение"))
+    return max(cands) if cands else None
+
+
+@bot.tree.command(name="inactive", description="Кто давно не ходил в рейды, не сидел в войсе и не отвечал")
+@app_commands.guild_only()
+@app_commands.rename(days="дней", role="роль")
+@app_commands.describe(days="Сколько дней без активности (по умолчанию 30)", role="Проверять только эту роль")
+async def inactive_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30,
+                       role: discord.Role = None):
+    if not has_access(interaction.user, "check"):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    now = time.time()
+    raids = raid_log()
+    rows, total, new, vac = [], 0, 0, 0
+    for m in interaction.guild.members:
+        if m.bot or (role is not None and role not in m.roles):
+            continue
+        total += 1
+        if m.joined_at and now - m.joined_at.timestamp() < days * 86400:
+            new += 1
+            continue
+        aw = data.get("away", {}).get(str(m.id))
+        if aw and (aw.get("until") is None or aw["until"] > now):
+            vac += 1
+            continue
+        act = last_activity(str(m.id), raids)
+        if act is None or now - act[0] > days * 86400:
+            rows.append((act[0] if act else 0, m, act))
+    rows.sort(key=lambda r: (r[0] != 0, r[0]))
+    lines = []
+    for _t, m, act in rows:
+        tail = f"{act[1]} <t:{act[0]}:R>" if act else "нет данных"
+        lines.append(f"{m.mention} · {short(m.display_name, 24)} — {tail}")
+    since = min(list(_voice) + list(_game), default=None)
+    foot = f"{len(rows)} из {total} · новичков {new}, в отпуске {vac} не считаются"
+    if since:
+        foot += f" · учёт войса и игры с {since[8:]}.{since[5:7]}"
+    await send_list(interaction, f"😴 Неактивные {days} дн.", lines, foot)
+
+
+@bot.tree.command(name="nickcheck", description="Список тех, у кого ник не в формате «Ник | Имя»")
+@app_commands.guild_only()
+async def nickcheck_cmd(interaction: discord.Interaction):
+    if not has_access(interaction.user, "check"):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    lines, ok = [], 0
+    ver = vf_store()["u"]
+    for m in sorted(interaction.guild.members, key=lambda m: (m.nick or "").lower()):
+        if m.bot:
+            continue
+        if m.nick and m.nick != NICK_PLACEHOLDER and normalize_nick(m.nick) == m.nick:
+            ok += 1
+            continue
+        if not m.nick:
+            why = "нет ника на сервере"
+        elif m.nick == NICK_PLACEHOLDER:
+            why = "ник не заполнен (стоит шаблон)"
+        else:
+            why = f"«{short(m.nick, 24)}»: не в формате"
+        mark = " ✅" if ver.get(str(m.id), {}).get("s") == "ok" else ""
+        lines.append(f"{m.mention} — {why}{mark}")
+    await send_list(interaction, "📝 Ники не в формате", lines, f"в порядке: {ok} · требуют внимания: {len(lines)}")
+
+
+def member_extra_fields(uid):
+    """Дополнительные поля карточки /find: рейды, подтверждение ника, перекличка, игра."""
+    out = []
+    try:
+        rl = raid_log().get(uid)
+        if rl:
+            now = time.time()
+            n30 = sum(1 for t, _ in rl if now - t < 30 * 86400)
+            roles = [r for _t, r in rl if r]
+            top = max(set(roles), key=roles.count) if roles else None
+            txt = f"за 30 дней: {n30} · всего: {len(rl)} · последний <t:{max(t for t, _ in rl)}:R>"
+            if top:
+                txt += f"\nчаще всего: {top}"
+            out.append(("Рейды", txt))
+        v = vf_store()["u"].get(uid)
+        if v:
+            if v.get("s") == "ok":
+                txt = f"✅ {v['nick']}" + (f" · {v['cls']}" if v.get("cls") else "") + (f" · {v['srv']}" if v.get("srv") else "")
+                txt += f"\nпроверил(а) <@{v['by']}> <t:{v['done']}:d>" if v.get("by") else ""
+            elif v.get("s") == "pending":
+                txt = f"⏳ ждёт проверки: {v['nick']}"
+            else:
+                txt = f"❌ заявка отклонена (<t:{v.get('done', v['at'])}:d>)"
+            out.append(("Ник в игре", txt))
+        a = data.get("alive", {}).get(uid)
+        if a:
+            out.append(("Перекличка", f"отозвался(ась) <t:{a}:R>"))
+        g = last_day_ts(_game, uid)
+        if g:
+            out.append(("Был(а) в игре", f"<t:{g}:D>"))
+    except Exception as e:
+        print("Ошибка полей карточки:", e)
+    return out
 
 
 # ---------------- Набор эмодзи ----------------
@@ -6856,6 +7557,7 @@ async def on_ready():
             _backfilled = True
             spawn(members_backfill())
             voice_start_sessions()
+            game_start_sessions()
     except Exception as e:
         print("Ошибка реестра участников:", e)
 
@@ -6863,5 +7565,6 @@ async def on_ready():
 try:
     bot.run(TOKEN)
 except discord.PrivilegedIntentsRequired:
-    print("ОШИБКА: включи Server Members Intent (и Message Content Intent, если на хостинге задано MESSAGE_CONTENT=1): "
+    print("ОШИБКА: включи Server Members Intent (и Message Content Intent, если на хостинге задано MESSAGE_CONTENT=1, "
+          "и Presence Intent, если задано PRESENCE=1): "
           "Discord Developer Portal -> твоё приложение -> Bot -> Privileged Gateway Intents, затем сохрани и перезапусти бота.")

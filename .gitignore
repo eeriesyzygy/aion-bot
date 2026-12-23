@@ -10,3 +10,5 @@ bot_data.before_restore.json
 bot_data_*.json
 voice_log.json
 voice_log.json.tmp
+game_log.json
+game_log.json.tmp
