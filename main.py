@@ -2635,7 +2635,7 @@ def settings_embed(guild):
     embed.add_field(name="Роль регистратора", value=registrar, inline=True)
     embed.add_field(name="Роль офицера (/find, /audit)", value=officer, inline=True)
     n_acc = sum(len(v.get("roles", [])) + len(v.get("users", [])) for v in acc_store().values())
-    embed.add_field(name="Доступ к командам (/access)", value=f"добавлено ролей и людей: {n_acc}", inline=True)
+    embed.add_field(name="Доступ к командам (/settings → «Проверки и доступ»)", value=f"добавлено ролей и людей: {n_acc}", inline=True)
     embed.add_field(name="Роль для пинга сборов", value=ping, inline=True)
     embed.add_field(name="Канал журнала", value=channel, inline=True)
     embed.add_field(name="Часовой пояс", value=f"{s['tz']} (сейчас {now_dt().strftime('%H:%M')})", inline=True)
@@ -2813,8 +2813,7 @@ async def settings_cmd(interaction: discord.Interaction):
     if not is_admin(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     await interaction.response.send_message(
-        embed=settings_embed(interaction.guild),
-        view=SettingsView(interaction.guild, interaction), ephemeral=True)
+        embed=hub_embed(interaction.guild), view=HubView(interaction.user.id, interaction.guild), ephemeral=True)
 
 
 # ---------------- Копии и уборка ----------------
@@ -3058,7 +3057,7 @@ def an_embed(guild):
     if miss:
         embed.add_field(name="⚠️ Боту не хватает прав", value=", ".join(miss), inline=False)
     if not cfg("log_channel"):
-        embed.add_field(name="💡 Совет", value="Задай канал журнала в /settings, туда придут тревоги.", inline=False)
+        embed.add_field(name="💡 Совет", value="Задай канал журнала в /settings → «Основное», туда придут тревоги.", inline=False)
     return embed
 
 
@@ -3396,7 +3395,7 @@ async def st_list(interaction: discord.Interaction):
     lines = [f"**{i}.** {_fmt_ts(s['ts'])} — ролей {len(s['roles'])}, каналов {len(s['channels'])}"
              for i, s in enumerate(snaps, 1)]
     embed = discord.Embed(title="♻️ Копии структуры", color=discord.Color.blurple(),
-                          description="\n".join(lines) or "Копий пока нет. Используй /structure save.")
+                          description="\n".join(lines) or "Копий пока нет. Открой /settings → «Копии и данные».")
     embed.add_field(name="Авто-копии (каждые 6 часов)", value=auto, inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -3420,7 +3419,7 @@ async def st_restore(interaction: discord.Interaction, num: app_commands.Range[i
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     snaps = _load_struct().get(str(interaction.guild.id), [])
     if num > len(snaps):
-        return await interaction.response.send_message("Такой копии нет. Смотри /structure list.", ephemeral=True)
+        return await interaction.response.send_message("Такой копии нет. Открой /settings → «Копии и данные».", ephemeral=True)
     snap = snaps[num - 1]
     miss_roles, miss_ch = struct_diff(interaction.guild, snap)
     if not miss_roles and not miss_ch:
@@ -3542,7 +3541,7 @@ def raid_embed(guild):
     if me and need and not getattr(me.guild_permissions, need[0]):
         embed.add_field(name="⚠️ Боту не хватает права", value=need[1], inline=False)
     if not cfg("log_channel"):
-        embed.add_field(name="💡 Совет", value="Задай канал журнала в /settings, туда придут тревоги.", inline=False)
+        embed.add_field(name="💡 Совет", value="Задай канал журнала в /settings → «Основное», туда придут тревоги.", inline=False)
     return embed
 
 
@@ -3796,7 +3795,7 @@ async def ac_list(interaction: discord.Interaction):
     lines = [f"<#{cid}> — старше {r['hours']} ч" + (", боты не трогаются" if r.get("keep_bot") else "")
              for cid, r in rules.items()]
     await interaction.response.send_message(
-        "🧹 **Автоочистка:**\n" + ("\n".join(lines) if lines else "не настроена. Добавь канал через /autoclean add."),
+        "🧹 **Автоочистка:**\n" + ("\n".join(lines) if lines else "не настроена. Добавь канал в /settings → «Автоочистка»."),
         ephemeral=True)
 
 
@@ -5350,7 +5349,7 @@ async def media_post(interaction: discord.Interaction, link: str, comment: app_c
     cid = cfg("media_channel")
     if not cid:
         return await interaction.response.send_message(
-            "Медиа-канал ещё не настроен. Администратору нужен `/media setup`.", ephemeral=True)
+            "Медиа-канал ещё не настроен. Администратору нужно настроить медиа в `/settings` → «Медиа».", ephemeral=True)
     channel = interaction.guild.get_channel(int(cid))
     if channel is None:
         return await interaction.response.send_message("Медиа-канал не найден.", ephemeral=True)
@@ -5394,25 +5393,9 @@ async def media_post(interaction: discord.Interaction, link: str, comment: app_c
     log(f"🎬 {interaction.user.mention} выложил(а) ролик: {link}")
 
 
-@media.command(name="setup", description="Настроить медиа-канал, роли и ограничения (админ)")
-@app_commands.default_permissions(administrator=True)
-@app_commands.rename(channel="канал", role="роль_подписки", creator="роль_медиа", cooldown="пауза_мин",
-                     lock_flag="только_медиа_пишут", approval="проверка_заявок", review="канал_заявок")
-@app_commands.describe(channel="Канал для роликов",
-                       role="Роль, которую тегают при новом ролике (если не указать, бот создаст)",
-                       creator="Роль «Медиа»: кто может выкладывать и писать в канале (если не указать, бот создаст)",
-                       cooldown="Пауза между публикациями одного человека, минут (0-1440)",
-                       lock_flag="Писать в канале могут только участники с ролью «Медиа»",
-                       approval="Заявки «Стать медиа» проверяет модератор (иначе роль выдаётся сразу)",
-                       review="Куда присылать заявки (по умолчанию канал журнала)")
-async def media_setup(interaction: discord.Interaction, channel: discord.TextChannel = None,
-                      role: discord.Role = None, creator: discord.Role = None,
-                      cooldown: app_commands.Range[int, 0, 1440] = None, lock_flag: bool = None,
-                      approval: bool = None, review: discord.TextChannel = None):
-    if not is_admin(interaction.user):
-        return await interaction.response.send_message("Нет прав.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    guild = interaction.guild
+async def media_configure(guild, channel=None, role=None, creator=None, cooldown=None, lock_flag=None,
+                          approval=None, review=None):
+    """Применяет настройки медиа-канала и возвращает embed с итогом."""
     note = ""
     async with lock:
         s_ = data["settings"]
@@ -5468,7 +5451,29 @@ async def media_setup(interaction: discord.Interaction, channel: discord.TextCha
                      f"Заявки: **{'проверяет модератор' if cfg('media_approval') else 'роль выдаётся сразу'}**"
                      f"{f' → <#{rid}>' if rid and cfg('media_approval') else ''}\n"
                      f"Пауза между публикациями: **{cfg('media_cooldown')} мин.**{note}{warn}\n\n"
-                     f"Дальше: `/media panel` отправляет сообщение с кнопками."))
+                     f"Дальше: в `/settings` → «Медиа» кнопка «Панель в этот канал»."))
+    return embed
+
+
+@media.command(name="setup", description="Настроить медиа-канал, роли и ограничения (админ)")
+@app_commands.default_permissions(administrator=True)
+@app_commands.rename(channel="канал", role="роль_подписки", creator="роль_медиа", cooldown="пауза_мин",
+                     lock_flag="только_медиа_пишут", approval="проверка_заявок", review="канал_заявок")
+@app_commands.describe(channel="Канал для роликов",
+                       role="Роль, которую тегают при новом ролике (если не указать, бот создаст)",
+                       creator="Роль «Медиа»: кто может выкладывать и писать в канале (если не указать, бот создаст)",
+                       cooldown="Пауза между публикациями одного человека, минут (0-1440)",
+                       lock_flag="Писать в канале могут только участники с ролью «Медиа»",
+                       approval="Заявки «Стать медиа» проверяет модератор (иначе роль выдаётся сразу)",
+                       review="Куда присылать заявки (по умолчанию канал журнала)")
+async def media_setup(interaction: discord.Interaction, channel: discord.TextChannel = None,
+                      role: discord.Role = None, creator: discord.Role = None,
+                      cooldown: app_commands.Range[int, 0, 1440] = None, lock_flag: bool = None,
+                      approval: bool = None, review: discord.TextChannel = None):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    embed = await media_configure(interaction.guild, channel, role, creator, cooldown, lock_flag, approval, review)
     await interaction.followup.send(embed=embed, ephemeral=True,
                                     allowed_mentions=discord.AllowedMentions.none())
 
@@ -5479,7 +5484,7 @@ async def media_panel(interaction: discord.Interaction):
     if not is_admin(interaction.user):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
     if get_media_role(interaction.guild) is None:
-        return await interaction.response.send_message("Сначала настрой роль: `/media setup`.", ephemeral=True)
+        return await interaction.response.send_message("Сначала настрой роль: `/settings` → «Медиа».", ephemeral=True)
     cid = cfg("media_channel")
     embed = discord.Embed(
         title="🎬 Уведомления о роликах и стримах", color=discord.Color.blurple(),
@@ -6512,7 +6517,7 @@ async def vf_give_role(guild, uid):
     """Выдаёт роль за подтверждённый ник. Возвращает (роль, None) или (None, причина)."""
     role = guild.get_role(int(cfg("verify_role")))
     if role is None:
-        return None, "роль удалена, выбери заново в /access → Параметры"
+        return None, "роль удалена, выбери заново в /settings → «Проверки и доступ» → Параметры"
     member = guild.get_member(uid)
     if member is None:
         return None, "человек уже не на сервере"
@@ -7031,6 +7036,498 @@ def member_extra_fields(uid):
     return out
 
 
+# ---------------- Единое меню настроек ----------------
+class NumModal(discord.ui.Modal):
+    """Окно с несколькими числами: поля (подпись, ключ настройки, от, до)."""
+
+    def __init__(self, title, fields, then):
+        super().__init__(title=title[:45])
+        self.fields, self.then = fields, then
+        self.inputs = []
+        for label, key, lo, hi in fields:
+            ti = discord.ui.TextInput(label=f"{label} ({lo}–{hi})"[:45], default=str(cfg(key)), max_length=5)
+            self.inputs.append(ti)
+            self.add_item(ti)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        vals = {}
+        for ti, (label, key, lo, hi) in zip(self.inputs, self.fields):
+            try:
+                n = int(ti.value.strip())
+            except ValueError:
+                return await interaction.response.send_message(f"«{label}»: нужно число.", ephemeral=True)
+            if not lo <= n <= hi:
+                return await interaction.response.send_message(f"«{label}»: от {lo} до {hi}.", ephemeral=True)
+            vals[key] = n
+        async with lock:
+            data["settings"].update(vals)
+            save()
+        log(f"⚙️ {interaction.user.mention} изменил(а) настройки: {self.title}")
+        await self.then(interaction)
+
+
+NOMENT = discord.AllowedMentions.none()
+
+
+class PanelBase(OwnerView):
+    """Основа панели: свой embed, обновление на месте."""
+    kind = ""
+
+    def __init__(self, owner, guild):
+        super().__init__(owner)
+        self.guild = guild
+
+    def embed(self):
+        raise NotImplementedError
+
+    async def refresh(self, interaction):
+        v = type(self)(self.owner, self.guild)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(embed=v.embed(), view=v, allowed_mentions=NOMENT)
+        else:
+            await interaction.response.edit_message(embed=v.embed(), view=v, allowed_mentions=NOMENT)
+
+    async def setkeys(self, interaction, note=None, **kw):
+        async with lock:
+            data["settings"].update(kw)
+            save()
+        log(f"⚙️ {interaction.user.mention} изменил(а) настройки: {self.kind}")
+        await self.refresh(interaction)
+
+    def btn(self, label, emoji, cb, row, style=discord.ButtonStyle.secondary, disabled=False):
+        b = discord.ui.Button(label=label, emoji=emoji, row=row, style=style, disabled=disabled)
+        b.callback = cb
+        self.add_item(b)
+        return b
+
+
+class AnPanel(PanelBase):
+    kind = "антислив"
+
+    def __init__(self, owner, guild):
+        super().__init__(owner, guild)
+        sel = discord.ui.Select(row=0, placeholder="Наказание", options=[
+            discord.SelectOption(label=t.capitalize(), value=k, default=(k == cfg("an_action")))
+            for k, t in AN_ACTIONS.items()])
+        sel.callback = self.on_action
+        self.add_item(sel)
+        us = discord.ui.UserSelect(row=1, placeholder="Добавить доверенного", min_values=1, max_values=10)
+        us.callback = self.on_trust
+        self.add_item(us)
+        tr = cfg("an_trusted")
+        if tr:
+            opts = [discord.SelectOption(label=(guild.get_member(int(u)).display_name if guild.get_member(int(u)) else u)[:100],
+                                         value=u) for u in tr[:25]]
+            rm = discord.ui.Select(row=2, placeholder="Убрать из доверенных…", options=opts, min_values=1, max_values=len(opts))
+            rm.callback = self.on_untrust
+            self.add_item(rm)
+        on = cfg("an_on")
+        self.btn("Выключить" if on else "Включить", "🛡", self.on_toggle, 3,
+                 discord.ButtonStyle.danger if on else discord.ButtonStyle.success)
+        self.btn("Порог и время", "⏱", self.on_limits, 3, discord.ButtonStyle.primary)
+
+    def embed(self):
+        return an_embed(self.guild)
+
+    async def on_action(self, i):
+        await self.setkeys(i, an_action=i.data["values"][0])
+
+    async def on_trust(self, i):
+        await self.setkeys(i, an_trusted=sorted(set(cfg("an_trusted")) | set(i.data["values"])))
+
+    async def on_untrust(self, i):
+        await self.setkeys(i, an_trusted=[u for u in cfg("an_trusted") if u not in i.data["values"]])
+
+    async def on_toggle(self, i):
+        await self.setkeys(i, an_on=not cfg("an_on"))
+
+    async def on_limits(self, i):
+        async def then(it):
+            await it.response.send_message("✅ Сохранено. Открой меню заново, чтобы увидеть новые значения.", ephemeral=True)
+        await i.response.send_modal(NumModal("Антислив", [("Порог действий", "an_limit", 2, 50),
+                                                           ("Окно, секунд", "an_window", 10, 600)], then))
+
+
+class RaidPanel(PanelBase):
+    kind = "защита от рейда"
+
+    def __init__(self, owner, guild):
+        super().__init__(owner, guild)
+        sel = discord.ui.Select(row=0, placeholder="Что делать с участниками рейда", options=[
+            discord.SelectOption(label=t.capitalize(), value=k, default=(k == cfg("raid_action")))
+            for k, t in RAID_ACTIONS.items()])
+        sel.callback = self.on_action
+        self.add_item(sel)
+        on = cfg("raid_on")
+        self.btn("Выключить" if on else "Включить", "🛡", self.on_toggle, 1,
+                 discord.ButtonStyle.danger if on else discord.ButtonStyle.success)
+        self.btn("Порог и время", "⏱", self.on_limits, 1, discord.ButtonStyle.primary)
+        self.btn("Завершить режим рейда", "🏁", self.on_end, 1)
+
+    def embed(self):
+        return raid_embed(self.guild)
+
+    async def on_action(self, i):
+        await self.setkeys(i, raid_action=i.data["values"][0])
+
+    async def on_toggle(self, i):
+        await self.setkeys(i, raid_on=not cfg("raid_on"))
+
+    async def on_limits(self, i):
+        async def then(it):
+            await it.response.send_message("✅ Сохранено. Открой меню заново, чтобы увидеть новые значения.", ephemeral=True)
+        await i.response.send_modal(NumModal("Защита от рейда", [("Порог заходов", "raid_limit", 3, 100),
+                                                                  ("Окно, секунд", "raid_window", 5, 300),
+                                                                  ("Режим держится, минут", "raid_minutes", 1, 120)], then))
+
+    async def on_end(self, i):
+        st = _raid_state.pop(self.guild.id, None)
+        _raid_joins.pop(self.guild.id, None)
+        if st:
+            log(f"🛡 {i.user.mention} досрочно завершил(а) режим рейда")
+        await self.refresh(i)
+
+
+class DataPanel(PanelBase):
+    kind = "копии и данные"
+
+    def __init__(self, owner, guild):
+        super().__init__(owner, guild)
+        snaps = _load_struct().get(str(guild.id), [])
+        if snaps:
+            opts = [discord.SelectOption(label=f"Копия {n}: {_fmt_ts(sn['ts'])}"[:100], value=str(n),
+                                         description=f"ролей {len(sn['roles'])}, каналов {len(sn['channels'])}")
+                    for n, sn in enumerate(snaps[:25], 1)]
+            sel = discord.ui.Select(row=0, placeholder="Вернуть удалённое из копии структуры…", options=opts)
+            sel.callback = self.on_restore
+            self.add_item(sel)
+        self.btn("Копия структуры сейчас", "♻️", self.on_save, 1, discord.ButtonStyle.primary)
+        auto = cfg("struct_auto")
+        self.btn("Автокопии структуры: выкл" if auto else "Автокопии структуры: вкл", "🔁", self.on_auto, 1,
+                 discord.ButtonStyle.danger if auto else discord.ButtonStyle.success)
+        self.btn("Копия данных бота", "💾", self.on_backup, 2)
+        mine = interaction_user_in_backups(owner)
+        self.btn("Автокопия мне в ЛС: выкл" if mine else "Автокопия мне в ЛС: вкл", "📬", self.on_backup_auto, 2,
+                 discord.ButtonStyle.danger if mine else discord.ButtonStyle.success)
+        self.btn("Уборка старых сборов", "🧹", self.on_cleanup, 2)
+
+    def embed(self):
+        snaps = _load_struct().get(str(self.guild.id), [])
+        lines = [f"**{n}.** {_fmt_ts(sn['ts'])}: ролей {len(sn['roles'])}, каналов {len(sn['channels'])}"
+                 for n, sn in enumerate(snaps[:8], 1)]
+        e = discord.Embed(title="💾 Копии и данные", color=discord.Color.blurple())
+        e.add_field(name="Копии структуры", value="\n".join(lines) or "пока нет", inline=False)
+        e.add_field(name="Автокопии структуры (раз в 6 часов)", value="включены" if cfg("struct_auto") else "выключены", inline=True)
+        e.add_field(name="Автокопия данных бота в ЛС", value=f"получателей: {len(data['backup_users'])}", inline=True)
+        e.set_footer(text="Восстановить данные бота из файла: команда /restore")
+        return e
+
+    async def on_restore(self, i):
+        await st_restore.callback(i, int(i.data["values"][0]))
+
+    async def on_save(self, i):
+        await st_save.callback(i)
+
+    async def on_auto(self, i):
+        await self.setkeys(i, struct_auto=not cfg("struct_auto"))
+
+    async def on_backup(self, i):
+        await backup.callback(i)
+
+    async def on_backup_auto(self, i):
+        await backup_auto.callback(i)
+
+    async def on_cleanup(self, i):
+        await cleanup.callback(i)
+
+
+def interaction_user_in_backups(uid):
+    return uid in data.get("backup_users", [])
+
+
+class AcModal(discord.ui.Modal):
+    def __init__(self, view, channel):
+        super().__init__(title=f"Автоочистка: #{channel.name}"[:45])
+        self.view, self.channel = view, channel
+        self.hours = discord.ui.TextInput(label="Удалять старше, часов (1–720)", default="24", max_length=3)
+        self.keep = discord.ui.TextInput(label="Не трогать сообщения ботов? (да/нет)", default="нет", max_length=3)
+        self.add_item(self.hours)
+        self.add_item(self.keep)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        try:
+            hours = int(self.hours.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("Часы: нужно число.", ephemeral=True)
+        if not 1 <= hours <= 720:
+            return await interaction.response.send_message("Часы: от 1 до 720.", ephemeral=True)
+        keep = self.keep.value.strip().lower() in ("да", "yes", "y", "1", "true")
+        me = self.channel.permissions_for(interaction.guild.me)
+        warn = ""
+        if not (me.view_channel and me.manage_messages and me.read_message_history):
+            warn = "\n⚠️ У бота в этом канале нет прав «Управлять сообщениями» и «Читать историю сообщений»."
+        async with lock:
+            data.setdefault("autoclean", {})[str(self.channel.id)] = {"hours": hours, "keep_bot": keep}
+            save()
+        log(f"🧹 {interaction.user.mention} включил(а) автоочистку {self.channel.mention}: старше {hours} ч")
+        await interaction.response.send_message(
+            f"✅ {self.channel.mention}: удаляю сообщения старше **{hours} ч**. Закреплённые, активные сборы и панели остаются.{warn}\n"
+            "Открой меню заново, чтобы увидеть обновлённый список.", ephemeral=True)
+
+
+class AcPanel(PanelBase):
+    kind = "автоочистка"
+
+    def __init__(self, owner, guild):
+        super().__init__(owner, guild)
+        cs = discord.ui.ChannelSelect(row=0, placeholder="Включить автоочистку для канала…",
+                                      channel_types=[discord.ChannelType.text])
+        cs.callback = self.on_add
+        self.add_item(cs)
+        rules = data.get("autoclean", {})
+        if rules:
+            opts = []
+            for cid in list(rules)[:25]:
+                ch = guild.get_channel(int(cid))
+                opts.append(discord.SelectOption(label=("#" + ch.name if ch else cid)[:100], value=cid,
+                                                 description=f"старше {rules[cid]['hours']} ч"))
+            rm = discord.ui.Select(row=1, placeholder="Выключить для канала…", options=opts)
+            rm.callback = self.on_remove
+            self.add_item(rm)
+        self.btn("Запустить сейчас", "▶️", self.on_run, 2, discord.ButtonStyle.primary)
+
+    def embed(self):
+        rules = data.get("autoclean", {})
+        lines = [f"<#{cid}>: старше {r['hours']} ч" + (", боты не трогаются" if r.get("keep_bot") else "")
+                 for cid, r in rules.items()]
+        return discord.Embed(title="🧹 Автоочистка каналов", color=discord.Color.blurple(),
+                             description="\n".join(lines) or "Не настроена. Выбери канал в списке ниже.")
+
+    async def on_add(self, i):
+        ch = self.guild.get_channel(int(i.data["values"][0]))
+        if ch is None:
+            return await i.response.send_message("Канал не найден.", ephemeral=True)
+        await i.response.send_modal(AcModal(self, ch))
+
+    async def on_remove(self, i):
+        cid = i.data["values"][0]
+        async with lock:
+            gone = data.setdefault("autoclean", {}).pop(cid, None)
+            save()
+        if gone:
+            log(f"🧹 {i.user.mention} выключил(а) автоочистку <#{cid}>")
+        await self.refresh(i)
+
+    async def on_run(self, i):
+        await ac_run.callback(i)
+
+
+class BdayModal(discord.ui.Modal):
+    def __init__(self, view):
+        super().__init__(title="Поздравления: время и текст")
+        self.view = view
+        self.hour = discord.ui.TextInput(label="Час поздравления (0–23)", default=str(cfg("bday_hour")), max_length=2)
+        self.text = discord.ui.TextInput(label="Свой текст ({user}, {age}); «-» = стандартные", required=False,
+                                         style=discord.TextStyle.paragraph, max_length=500, default=cfg("bday_text") or "")
+        self.add_item(self.hour)
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not is_admin(interaction.user):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        try:
+            h = int(self.hour.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("Час: нужно число.", ephemeral=True)
+        if not 0 <= h <= 23:
+            return await interaction.response.send_message("Час: от 0 до 23.", ephemeral=True)
+        t = self.text.value.strip()
+        async with lock:
+            data["settings"]["bday_hour"] = h
+            data["settings"]["bday_text"] = "" if t in ("", "-") else t[:500]
+            save()
+        log(f"⚙️ {interaction.user.mention} изменил(а) настройки поздравлений")
+        await interaction.response.send_message("✅ Сохранено. Открой меню заново, чтобы увидеть новые значения.", ephemeral=True)
+
+
+class BdayPanel(PanelBase):
+    kind = "дни рождения"
+
+    def __init__(self, owner, guild):
+        super().__init__(owner, guild)
+        cs = discord.ui.ChannelSelect(row=0, placeholder="Канал поздравлений", channel_types=[discord.ChannelType.text])
+        cs.callback = self.on_channel
+        self.add_item(cs)
+        self.btn("Час и текст", "🕘", self.on_text, 1, discord.ButtonStyle.primary)
+        self.btn("Пример поздравления", "🎂", self.on_test, 1)
+
+    def embed(self):
+        cid = cfg("bday_channel")
+        warn = ""
+        if cid:
+            ch = self.guild.get_channel(int(cid))
+            if ch is None or not (ch.permissions_for(self.guild.me).send_messages and ch.permissions_for(self.guild.me).embed_links):
+                warn = "\n⚠️ У бота нет прав писать и встраивать ссылки в этом канале."
+        return discord.Embed(title="🎂 Поздравления с днём рождения", color=discord.Color.gold(),
+                             description=(f"Канал: {f'<#{cid}>' if cid else '⚠️ не задан'}\n"
+                                          f"Время: **{int(cfg('bday_hour')):02d}:00** ({cfg('tz')})\n"
+                                          f"Текст: {cfg('bday_text') or 'стандартные (случайные)'}\n"
+                                          f"Записано дней рождения: **{len(bdays())}**{warn}"))
+
+    async def on_channel(self, i):
+        await self.setkeys(i, bday_channel=i.data["values"][0])
+
+    async def on_text(self, i):
+        await i.response.send_modal(BdayModal(self))
+
+    async def on_test(self, i):
+        await bday_test.callback(i)
+
+
+class MediaNumModal(discord.ui.Modal):
+    def __init__(self, view):
+        super().__init__(title="Медиа: пауза между публикациями")
+        self.view = view
+        self.cd = discord.ui.TextInput(label="Пауза, минут (0–1440)", default=str(cfg("media_cooldown")), max_length=4)
+        self.add_item(self.cd)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            n = int(self.cd.value.strip())
+        except ValueError:
+            return await interaction.response.send_message("Нужно число.", ephemeral=True)
+        if not 0 <= n <= 1440:
+            return await interaction.response.send_message("От 0 до 1440.", ephemeral=True)
+        await interaction.response.defer()
+        await media_configure(interaction.guild, cooldown=n)
+        await interaction.followup.send("✅ Сохранено. Открой меню заново, чтобы увидеть новые значения.", ephemeral=True)
+
+
+class MediaPanel(PanelBase):
+    kind = "медиа"
+
+    def __init__(self, owner, guild):
+        super().__init__(owner, guild)
+        for row, ph, cb, kind in ((0, "Канал для роликов", self.on_channel, "ch"),
+                                  (1, "Роль подписки (её тегают)", self.on_role, "role"),
+                                  (2, "Роль «Медиа» (кто выкладывает)", self.on_creator, "role"),
+                                  (3, "Канал заявок «Стать медиа»", self.on_review, "ch")):
+            if kind == "ch":
+                item = discord.ui.ChannelSelect(row=row, placeholder=ph, channel_types=[discord.ChannelType.text])
+            else:
+                item = discord.ui.RoleSelect(row=row, placeholder=ph)
+            item.callback = cb
+            self.add_item(item)
+        self.btn("Пишут только «Медиа»: " + ("да" if cfg("media_lock") else "нет"), "🔒", self.on_lock, 4,
+                 discord.ButtonStyle.success if cfg("media_lock") else discord.ButtonStyle.secondary)
+        self.btn("Заявки: " + ("проверка" if cfg("media_approval") else "сразу"), "📝", self.on_approval, 4)
+        self.btn("Пауза", "⏱", self.on_cd, 4)
+        self.btn("Создать роли", "✨", self.on_apply, 4, discord.ButtonStyle.primary)
+        self.btn("Панель в этот канал", "📌", self.on_panel, 4)
+
+    def embed(self):
+        g = self.guild
+        cid, sub, cr = cfg("media_channel"), get_media_role(g), get_creator_role(g)
+        rid = cfg("media_review") or cfg("log_channel")
+        return discord.Embed(
+            title="🎬 Медиа", color=discord.Color.blurple(),
+            description=(f"Канал: {f'<#{cid}>' if cid else '⚠️ не задан'}\n"
+                         f"Роль подписки: {sub.mention if sub else '⚠️ не задана'}\n"
+                         f"Роль «Медиа»: {cr.mention if cr else '⚠️ не задана'}\n"
+                         f"Писать в канале: **{'только «Медиа»' if cfg('media_lock') else 'все'}**\n"
+                         f"Заявки: **{'проверяет модератор' if cfg('media_approval') else 'роль выдаётся сразу'}**"
+                         f"{f' → <#{rid}>' if rid and cfg('media_approval') else ''}\n"
+                         f"Пауза между публикациями: **{cfg('media_cooldown')} мин.**\n\n"
+                         "«Создать роли» создаёт недостающие роли и применяет доступ к каналу."))
+
+    async def _apply(self, i, **kw):
+        await i.response.defer()
+        await media_configure(self.guild, **kw)
+        await self.refresh(i)
+
+    async def on_channel(self, i):
+        await self._apply(i, channel=self.guild.get_channel(int(i.data["values"][0])))
+
+    async def on_role(self, i):
+        await self._apply(i, role=self.guild.get_role(int(i.data["values"][0])))
+
+    async def on_creator(self, i):
+        await self._apply(i, creator=self.guild.get_role(int(i.data["values"][0])))
+
+    async def on_review(self, i):
+        await self._apply(i, review=self.guild.get_channel(int(i.data["values"][0])))
+
+    async def on_lock(self, i):
+        await self._apply(i, lock_flag=not cfg("media_lock"))
+
+    async def on_approval(self, i):
+        await self._apply(i, approval=not cfg("media_approval"))
+
+    async def on_apply(self, i):
+        await self._apply(i)
+
+    async def on_cd(self, i):
+        await i.response.send_modal(MediaNumModal(self))
+
+    async def on_panel(self, i):
+        await media_panel.callback(i)
+
+
+# ---------------- Главное меню ----------------
+HUB_SECTIONS = [
+    # (подпись, эмодзи, ряд, обработчик)
+    ("Основное", "⚙️", 0), ("Проверки и доступ", "🔑", 0), ("Живой бот", "🤖", 0),
+    ("Антислив", "🛡", 1), ("Защита от рейда", "🚨", 1), ("Копии и данные", "💾", 1),
+    ("Автоочистка", "🧹", 2), ("Дни рождения", "🎂", 2), ("Медиа", "🎬", 2), ("Эмодзи", "😊", 2),
+]
+
+
+class HubView(OwnerView):
+    def __init__(self, owner, guild):
+        super().__init__(owner)
+        self.guild = guild
+        for label, emoji, row in HUB_SECTIONS:
+            b = discord.ui.Button(label=label, emoji=emoji, row=row, style=discord.ButtonStyle.secondary)
+            b.callback = self._open(label)
+            self.add_item(b)
+
+    def _open(self, label):
+        async def cb(i: discord.Interaction):
+            if not is_admin(i.user):
+                return await i.response.send_message("Нет прав.", ephemeral=True)
+            g = self.guild
+            if label == "Основное":
+                return await i.response.send_message(embed=settings_embed(g), view=SettingsView(g, i), ephemeral=True)
+            if label == "Проверки и доступ":
+                v = AccessView(i.user.id, g)
+                return await i.response.send_message(embed=v.embed(), view=v, ephemeral=True, allowed_mentions=NOMENT)
+            if label == "Живой бот":
+                return await ai_cmd.callback(i)
+            if label == "Эмодзи":
+                return await emoji_cmd.callback(i)
+            panel = {"Антислив": AnPanel, "Защита от рейда": RaidPanel, "Копии и данные": DataPanel,
+                     "Автоочистка": AcPanel, "Дни рождения": BdayPanel, "Медиа": MediaPanel}[label](i.user.id, g)
+            await i.response.send_message(embed=panel.embed(), view=panel, ephemeral=True, allowed_mentions=NOMENT)
+        return cb
+
+
+def hub_embed(guild):
+    on = lambda x: "🟢" if x else "⚪"
+    e = discord.Embed(title="⚙️ Настройки бота", color=discord.Color.blurple(),
+                      description="Выбери раздел: он откроется отдельным окном. Это меню остаётся на месте, "
+                                  "так что можно открывать разделы один за другим.")
+    e.add_field(name="Состояние", inline=False, value=(
+        f"{on(cfg('an_on'))} антислив · {on(cfg('raid_on'))} защита от рейда · {on(cfg('struct_auto'))} автокопии структуры\n"
+        f"{on(cfg('ai_on'))} живой бот · {on(cfg('auto_rc_on'))} автоперекличка · {on(cfg('auto_rep_on'))} автоотчёт\n"
+        f"{on(data.get('autoclean'))} автоочистка · {on(cfg('bday_channel'))} дни рождения · {on(cfg('media_channel'))} медиа"))
+    e.set_footer(text="Рабочие команды (/find, /voice, /verify, /rollcall и др.) остаются отдельными.")
+    return e
+
+
 # ---------------- Набор эмодзи ----------------
 EMOJI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji")
 _emoji_busy = False
@@ -7379,7 +7876,7 @@ def ai_owner_cmd(text):
         save()
         return f"Забыл заметок: {n} ✅"
     if len(notes) >= 20:
-        return "Заметок уже 20, это максимум. Скажи «забудь всё» или удали лишнее в /ai."
+        return "Заметок уже 20, это максимум. Скажи «забудь всё» или удали лишнее в /settings → «Живой бот»."
     notes.append(f"Не упоминай и не обсуждай, пока владелец сам не попросит: {rest[:250]}")
     data["ai_notes"] = notes
     save()
@@ -7789,6 +8286,12 @@ async def on_ready():
     except Exception as e:
         print("Ошибка реестра участников:", e)
 
+
+# Отдельные команды настроек заменены единым меню /settings
+for _name in ("access", "ai", "emoji", "backup_auto", "cleanup", "antinuke", "structure", "raid", "autoclean"):
+    bot.tree.remove_command(_name)
+for _grp, _sub in ((bday, "setup"), (bday, "test"), (media, "setup"), (media, "panel")):
+    _grp.remove_command(_sub)
 
 try:
     bot.run(TOKEN)
