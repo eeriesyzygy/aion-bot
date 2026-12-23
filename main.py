@@ -55,7 +55,7 @@ DEFAULT_SETTINGS = {
     "voice_role": None,         # устарело: переносится в /access
     "check_channel": None,      # канал, куда идут проверки ников и итоги переклички
     "inactive_days": 30,        # /inactive по умолчанию: сколько дней без активности
-    "rollcall_days": 3,         # /rollcall по умолчанию: сколько дней принимать отклики
+    "rollcall_days": 0,         # /rollcall по умолчанию: сколько дней принимать отклики (0 = без срока)
     "rollcall_role": None,      # /rollcall по умолчанию: для какой роли (None = для всех)
     "verify_role": None,        # роль, которую бот выдаёт после подтверждения ника
     "stats_keep_days": 400,     # сколько хранить статистику голоса и игры
@@ -1889,6 +1889,14 @@ class Bot(commands.Bot):
         load_members()
         load_voice()
         load_game()
+        try:
+            if not data.get("_mig_rc0"):
+                if data["settings"].get("rollcall_days") == 3:
+                    data["settings"]["rollcall_days"] = 0
+                data["_mig_rc0"] = True
+                save()
+        except Exception as e:
+            print("Не удалось перенести срок переклички:", e)
         try:
             vr = data["settings"].get("voice_role")
             if vr:
@@ -6694,15 +6702,50 @@ def rc_store():
     return data.setdefault("rollcalls", {})
 
 
-def rc_embed(rc):
+def rc_state(rc, guild):
+    """Кого ждём, кто откликнулся, кто в отпуске, кто ещё нет."""
+    role = guild.get_role(int(rc["role"])) if rc.get("role") else None
+    expected = [m for m in guild.members if not m.bot and (role is None or role in m.roles)]
+    answered = [m for m in expected if str(m.id) in rc["answers"]]
+    rest = [m for m in expected if str(m.id) not in rc["answers"]]
+    vac = [m for m in rest if away_info(m.id)]
+    missing = [m for m in rest if not away_info(m.id)]
+    missing.sort(key=lambda m: m.display_name.lower())
+    return role, expected, answered, vac, missing
+
+
+def rc_embed(rc, guild=None):
     done = rc.get("done")
     e = discord.Embed(title="📣 Перекличка" + (" завершена" if done else ""),
                       color=discord.Color.greyple() if done else discord.Color.gold())
     who = f"для роли <@&{rc['role']}>" if rc.get("role") else "для всех участников"
-    e.description = (f"Нажми «Я играю», если ты ещё с нами и играешь в AION 2.\n{who}\n"
-                     + ("" if done else f"Принимаем до <t:{rc['end']}:f> (<t:{rc['end']}:R>)"))
-    e.set_footer(text=f"Откликнулось: {len(rc['answers'])}")
+    if done:
+        tail = ""
+    elif rc.get("end"):
+        tail = f"\nПринимаем до <t:{rc['end']}:f> (<t:{rc['end']}:R>)"
+    else:
+        tail = "\nБез срока: сообщение остаётся, пока его не завершат."
+    e.description = ("Нажми «Я играю», если ты ещё с нами и играешь в AION 2. "
+                     f"Если ты в отпуске, нажми «Я в отпуске».\n{who}{tail}")
+    if guild is not None:
+        _role, expected, answered, vac, missing = rc_state(rc, guild)
+        total = len(expected)
+        filled = round(10 * len(answered) / total) if total else 0
+        e.add_field(name="Откликнулись", value=f"**{len(answered)}** из {total}\n{'▰' * filled}{'▱' * (10 - filled)}",
+                    inline=True)
+        e.add_field(name="В отпуске", value=str(len(vac)), inline=True)
+        e.add_field(name="Ещё не отозвались", value=str(len(missing)), inline=True)
+    else:
+        e.set_footer(text=f"Откликнулось: {len(rc['answers'])}")
     return e
+
+
+def rc_ping(guild, rc):
+    """Тег состава в тексте сообщения: пингуем роль, для «всех» никого не пингуем."""
+    role = guild.get_role(int(rc["role"])) if rc.get("role") else None
+    if role is None:
+        return None, discord.AllowedMentions.none()
+    return role.mention, discord.AllowedMentions(roles=[role])
 
 
 async def rc_finish(mid, force_by=None):
@@ -6717,16 +6760,13 @@ async def rc_finish(mid, force_by=None):
     ch = bot.get_channel(rc["ch"])
     if ch is not None:
         try:
-            await ch.get_partial_message(int(mid)).edit(embed=rc_embed(rc), view=None)
+            await ch.get_partial_message(int(mid)).edit(embed=rc_embed(rc, g), view=None)
         except discord.HTTPException:
             pass
     if g is None:
         return True
-    role = g.get_role(int(rc["role"])) if rc.get("role") else None
-    expected = [m for m in g.members if not m.bot and (role is None or role in m.roles)]
-    missing = [m for m in expected if str(m.id) not in rc["answers"]]
-    missing.sort(key=lambda m: m.display_name.lower())
-    head = (f"📣 Итог переклички: откликнулось {len(expected) - len(missing)} из {len(expected)}"
+    role, expected, answered, vac, missing = rc_state(rc, g)
+    head = (f"📣 Итог переклички: откликнулось {len(answered)} из {len(expected)}"
             + (f" (роль {role.name})" if role else ""))
     lines = [f"{m.mention} · {short(m.display_name, 30)}" for m in missing] or ["Откликнулись все 🎉"]
     chunks = [lines[i:i + 40] for i in range(0, len(lines), 40)]
@@ -6744,13 +6784,45 @@ async def rc_finish(mid, force_by=None):
         for i, c in enumerate(chunks):
             em = discord.Embed(title=head if i == 0 else head + " (продолжение)", description="\n".join(c),
                                color=discord.Color.gold())
-            if i == 0 and missing:
-                em.set_footer(text=f"Не откликнулись: {len(missing)}")
+            if i == 0:
+                foot = f"Не откликнулись: {len(missing)}"
+                if vac:
+                    foot += f" · в отпуске: {len(vac)}"
+                em.set_footer(text=foot)
+            if i == 0 and vac:
+                em.add_field(name="В отпуске", value=", ".join(short(m.display_name, 20) for m in vac[:25])[:1000],
+                             inline=False)
             try:
                 await t.send(embed=em, allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException:
                 break
     return True
+
+
+async def rc_refresh_message(mid):
+    rc = rc_store().get(str(mid))
+    g = bot.get_guild(rc["guild"]) if rc else None
+    ch = bot.get_channel(rc["ch"]) if rc else None
+    if rc and g is not None and ch is not None and not rc.get("done"):
+        try:
+            await ch.get_partial_message(int(mid)).edit(embed=rc_embed(rc, g))
+        except discord.HTTPException:
+            pass
+
+
+class RcVacModal(discord.ui.Modal):
+    def __init__(self, mid):
+        super().__init__(title="Я в отпуске")
+        self.mid = mid
+        self.until = discord.ui.TextInput(label="До какой даты (например 15.12), пусто = пока не вернусь", required=False,
+                                          max_length=12)
+        self.reason = discord.ui.TextInput(label="Причина (необязательно)", required=False, max_length=100)
+        self.add_item(self.until)
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await away.callback(interaction, self.until.value.strip(), self.reason.value.strip())
+        await rc_refresh_message(self.mid)
 
 
 class RollcallView(discord.ui.View):
@@ -6768,10 +6840,33 @@ class RollcallView(discord.ui.View):
             ts = int(time.time())
             rc["answers"][str(interaction.user.id)] = ts
             data.setdefault("alive", {})[str(interaction.user.id)] = ts
+            if data["away"].pop(str(interaction.user.id), None):
+                log(f"🏖 {interaction.user.mention} вернулся(лась) из отпуска (перекличка)")
             save()
-        await interaction.response.edit_message(embed=rc_embed(rc))
+        await interaction.response.edit_message(embed=rc_embed(rc, interaction.guild))
 
-    @discord.ui.button(label="Итог сейчас", style=discord.ButtonStyle.secondary, emoji="🏁", custom_id="rc:end")
+    @discord.ui.button(label="Я в отпуске", style=discord.ButtonStyle.primary, emoji="🏖", custom_id="rc:vac")
+    async def vac(self, interaction: discord.Interaction, button: discord.ui.Button):
+        rc = rc_store().get(str(interaction.message.id))
+        if not rc or rc.get("done"):
+            return await interaction.response.send_message("Перекличка завершена.", ephemeral=True)
+        if rc.get("role") and not any(str(r.id) == rc["role"] for r in interaction.user.roles):
+            return await interaction.response.send_message("Эта перекличка не для твоей роли.", ephemeral=True)
+        await interaction.response.send_modal(RcVacModal(interaction.message.id))
+
+    @discord.ui.button(label="Кто не отозвался", style=discord.ButtonStyle.secondary, emoji="📋", custom_id="rc:report")
+    async def report(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not has_access(interaction.user, "check"):
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        rc = rc_store().get(str(interaction.message.id))
+        if not rc:
+            return await interaction.response.send_message("Перекличка не найдена.", ephemeral=True)
+        _role, expected, answered, vac, missing = rc_state(rc, interaction.guild)
+        lines = [f"{m.mention} · {short(m.display_name, 30)}" for m in missing]
+        await send_list(interaction, "📋 Ещё не отозвались", lines,
+                        f"откликнулись {len(answered)} из {len(expected)} · в отпуске {len(vac)}")
+
+    @discord.ui.button(label="Завершить", style=discord.ButtonStyle.danger, emoji="🏁", custom_id="rc:end")
     async def end(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not has_access(interaction.user, "check"):
             return await interaction.response.send_message("Нет прав.", ephemeral=True)
@@ -6784,7 +6879,7 @@ async def rollcall_loop():
     now = time.time()
     for mid, rc in list(rc_store().items()):
         try:
-            if not rc.get("done") and rc["end"] <= now:
+            if not rc.get("done") and rc.get("end") and rc["end"] <= now:
                 await rc_finish(mid)
             elif rc.get("done") and rc["done"] + 30 * 86400 < now:
                 rc_store().pop(mid, None)
@@ -6793,29 +6888,30 @@ async def rollcall_loop():
 
 
 def rc_new(guild_id, ch_id, by, days, role_id):
-    return {"guild": guild_id, "ch": ch_id, "by": by, "end": int(time.time()) + days * 86400,
+    return {"guild": guild_id, "ch": ch_id, "by": by, "end": (int(time.time()) + days * 86400) if days else None,
             "role": role_id, "answers": {}, "done": None}
 
 
 @bot.tree.command(name="rollcall", description="Перекличка: кто ещё играет. Бот покажет, кто не откликнулся")
 @app_commands.guild_only()
 @app_commands.rename(days="дней", role="роль")
-@app_commands.describe(days="Сколько дней принимать отклики (1–14, по умолчанию из настроек)",
+@app_commands.describe(days="Сколько дней принимать отклики (0 = без срока; по умолчанию из настроек)",
                        role="Только для этой роли (без неё: роль из настроек или все)")
-async def rollcall_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 1, 14] = None,
+async def rollcall_cmd(interaction: discord.Interaction, days: app_commands.Range[int, 0, 14] = None,
                        role: discord.Role = None):
     if not has_access(interaction.user, "check"):
         return await interaction.response.send_message("Нет прав.", ephemeral=True)
-    days = days or cfg("rollcall_days")
+    days = cfg("rollcall_days") if days is None else days
     role_id = str(role.id) if role else cfg("rollcall_role")
     rc = rc_new(interaction.guild_id, interaction.channel_id, interaction.user.id, days, role_id)
-    await interaction.response.send_message(embed=rc_embed(rc), view=RollcallView(),
-                                            allowed_mentions=discord.AllowedMentions.none())
+    ping, am = rc_ping(interaction.guild, rc)
+    await interaction.response.send_message(content=ping, embed=rc_embed(rc, interaction.guild), view=RollcallView(),
+                                            allowed_mentions=am)
     msg = await interaction.original_response()
     async with lock:
         rc_store()[str(msg.id)] = rc
         save()
-    log(f"📣 {interaction.user.mention} запустил(а) перекличку на {days} дн.")
+    log(f"📣 {interaction.user.mention} запустил(а) перекличку " + (f"на {days} дн." if days else "без срока"))
 
 
 # ---------------- Неактивные и проверка ников ----------------
@@ -6911,7 +7007,7 @@ class ParamsModal(discord.ui.Modal):
         self.view = view
         mk = lambda label, key: discord.ui.TextInput(label=label, default=str(cfg(key)), max_length=4)
         self.f = [(mk("Неактивные: дней без активности (1–365)", "inactive_days"), "inactive_days", 1, 365),
-                  (mk("Перекличка: дней на отклик (1–14)", "rollcall_days"), "rollcall_days", 1, 14),
+                  (mk("Перекличка: дней, 0 = без срока (0–14)", "rollcall_days"), "rollcall_days", 0, 14),
                   (mk("Автоперекличка: раз в сколько недель (1–12)", "auto_rc_weeks"), "auto_rc_weeks", 1, 12),
                   (mk("Автоотчёт: раз в сколько дней (1–30)", "auto_rep_days"), "auto_rep_days", 1, 30),
                   (mk("Хранить статистику, дней (30–1000)", "stats_keep_days"), "stats_keep_days", 30, 1000)]
@@ -6971,7 +7067,8 @@ class ParamsView(OwnerView):
         chan = s.get("auto_rc_channel") or s.get("check_channel")
         e = discord.Embed(title="⚙️ Параметры проверок", color=discord.Color.blurple())
         e.add_field(name="Неактивные (/inactive)", value=f"{s['inactive_days']} дн. без активности", inline=True)
-        e.add_field(name="Перекличка (/rollcall)", value=f"{s['rollcall_days']} дн. на отклик\nдля: {role}", inline=True)
+        e.add_field(name="Перекличка (/rollcall)",
+                    value=(f"{s['rollcall_days']} дн. на отклик" if s["rollcall_days"] else "без срока") + f"\nдля: {role}", inline=True)
         e.add_field(name="Хранение статистики", value=f"{s['stats_keep_days']} дн.", inline=True)
         e.add_field(name="Роль за подтверждённый ник",
                     value=f"<@&{s['verify_role']}>" if s.get("verify_role") else "не выдаётся", inline=True)
@@ -7038,13 +7135,17 @@ async def auto_check_loop():
         g = bot.guilds[0] if bot.guilds else None
         if g is None:
             return
-        if cfg("auto_rc_on") and now - cfg("auto_rc_last") >= cfg("auto_rc_weeks") * 7 * 86400 \
-                and not any(not r.get("done") for r in rc_store().values()):
+        if cfg("auto_rc_on") and now - cfg("auto_rc_last") >= cfg("auto_rc_weeks") * 7 * 86400:
             cid = cfg("auto_rc_channel") or cfg("check_channel")
             ch = bot.get_channel(int(cid)) if cid else None
             if ch is not None:
+                for old_id, old in list(rc_store().items()):    # прошлая автоперекличка закрывается итогом
+                    if old.get("auto") and not old.get("done"):
+                        await rc_finish(old_id)
                 rc = rc_new(g.id, ch.id, g.owner_id, cfg("rollcall_days"), cfg("rollcall_role"))
-                msg = await ch.send(embed=rc_embed(rc), view=RollcallView(), allowed_mentions=discord.AllowedMentions.none())
+                rc["auto"] = True
+                ping, am = rc_ping(g, rc)
+                msg = await ch.send(content=ping, embed=rc_embed(rc, g), view=RollcallView(), allowed_mentions=am)
                 async with lock:
                     rc_store()[str(msg.id)] = rc
                     data["settings"]["auto_rc_last"] = int(now)
