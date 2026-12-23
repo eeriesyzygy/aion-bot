@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+import contextvars
 import copy
 import io
 import json
@@ -214,8 +215,57 @@ def save():
 
 
 # ---------------- Права ----------------
+# Доступ к команде, выданный вручную в /settings → «Права команд». Действует только внутри этой команды
+# и только для того, кто её вызвал (в том числе в окнах и кнопках, которые она открыла).
+_grant_uid = contextvars.ContextVar("grant_uid", default=None)
+
+
 def is_admin(member):
-    return member.guild_permissions.administrator
+    if member.guild_permissions.administrator:
+        return True
+    g = _grant_uid.get()
+    return g is not None and g == member.id
+
+
+def _patch_ui_grants():
+    """Окна и меню помнят, что команда была выдана вручную, и передают это своим кнопкам."""
+    try:
+        v_init, v_task = discord.ui.View.__init__, discord.ui.View._scheduled_task
+        m_init, m_task = discord.ui.Modal.__init__, discord.ui.Modal._scheduled_task
+
+        def mk_init(orig):
+            def init(self, *a, **k):
+                orig(self, *a, **k)
+                self._bot_grant = _grant_uid.get()
+            return init
+
+        def mk_task(orig):
+            async def task(self, *a, **k):
+                it = next((x for x in a if isinstance(x, discord.Interaction)), None)
+                g = getattr(self, "_bot_grant", None)
+                if it is not None and g is not None and g == it.user.id:
+                    _grant_uid.set(g)
+                return await orig(self, *a, **k)
+            return task
+
+        discord.ui.View.__init__, discord.ui.View._scheduled_task = mk_init(v_init), mk_task(v_task)
+        discord.ui.Modal.__init__, discord.ui.Modal._scheduled_task = mk_init(m_init), mk_task(m_task)
+    except Exception as e:
+        print("Не удалось включить передачу прав командам в окнах:", e)
+
+
+_patch_ui_grants()
+
+
+def cmd_granted(member, name):
+    """Выдан ли этому человеку доступ к команде вручную (его роль или он сам)."""
+    st = data.get("cmd_access", {}).get(name)
+    if not st:
+        return False
+    if str(member.id) in st.get("users", []):
+        return True
+    ids = set(st.get("roles", []))
+    return any(str(r.id) in ids for r in getattr(member, "roles", []))
 
 
 def is_registrar(member):
@@ -1811,6 +1861,17 @@ async def before_backup_loop():
 
 
 # ---------------- Бот ----------------
+class BotTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        try:
+            cmd = interaction.command
+            if cmd is not None and interaction.guild is not None and cmd_granted(interaction.user, cmd.qualified_name):
+                _grant_uid.set(interaction.user.id)
+        except Exception as e:
+            print("Ошибка проверки выданных прав:", e)
+        return True
+
+
 class Bot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -1819,7 +1880,7 @@ class Bot(commands.Bot):
             intents.message_content = True
         if os.environ.get("PRESENCE") == "1":
             intents.presences = True    # нужен для учёта времени в AION 2 (/game)
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix="!", intents=intents, tree_cls=BotTree)
 
     async def setup_hook(self):
         asyncio.create_task(asyncio.to_thread(_preload_ai))
@@ -1851,6 +1912,10 @@ class Bot(commands.Bot):
         self.add_view(MediaPanelView())
         self.add_view(MediaPostView())
         self.add_view(MediaAppView())
+        try:
+            apply_cmd_visibility()
+        except Exception as e:
+            print("Не удалось применить видимость команд:", e)
         try:
             synced = await self.tree.sync()
             print(f"Синхронизировано команд: {len(synced)}: " + ", ".join(c.name for c in synced))
@@ -1897,6 +1962,8 @@ async def type_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.default_permissions(administrator=True)
 @app_commands.guild_only()
 async def panel(interaction: discord.Interaction):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Нет прав.", ephemeral=True)
     view = PanelView()
     if not view.children:
         return await interaction.response.send_message("Список боссов пуст. Добавь через /boss_add.", ephemeral=True)
@@ -7477,12 +7544,178 @@ class MediaPanel(PanelBase):
         await media_panel.callback(i)
 
 
+# ---------------- Права отдельных команд ----------------
+# (блок, [(команда, кто может по умолчанию)])
+COMMAND_BLOCKS = [
+    ("🎯 Сборы и рейды", [("panel", "Админ"), ("boss_add", "Регистратор"), ("boss_rename", "Регистратор"),
+                         ("boss_remove", "Регистратор"), ("type_rename", "Регистратор"), ("boss_list", "Все"),
+                         ("balance", "Регистратор"), ("archive", "Регистратор"),
+                         ("role_add", "Админ"), ("role_remove", "Админ")]),
+    ("🏖 Отпуск", [("away", "Все"), ("back", "Все"), ("away_list", "Регистратор")]),
+    ("👤 Участники и ники", [("nick", "Все"), ("nicks", "Админ"), ("nickmass set", "Админ"),
+                            ("nickmass restore", "Админ"), ("nickmass status", "Админ"),
+                            ("nickcheck", "Офицер + список «Проверки»"), ("find", "Офицер + список «Поиск»"),
+                            ("audit", "Офицер")]),
+    ("📊 Статистика", [("voice", "Офицер + список «Голос и игра»"), ("game", "Офицер + список «Голос и игра»")]),
+    ("✅ Проверки состава", [("verify", "Все"), ("rollcall", "Офицер + список «Проверки»"),
+                            ("inactive", "Офицер + список «Проверки»")]),
+    ("🎁 Розыгрыши, медиа, дни рождения", [("giveaway", "Админ"), ("media post", "Роль «Медиа» и админ"),
+                                          ("bday set", "Все (за другого: админ)"), ("bday remove", "Все (за другого: админ)"),
+                                          ("bday list", "Все")]),
+    ("⚙️ Настройки и данные", [("settings", "Админ"), ("backup", "Админ"), ("restore", "Админ"),
+                              ("clear", "Админ и владелец")]),
+]
+RISKY_COMMANDS = {"settings", "restore", "backup", "clear", "giveaway", "nicks", "nickmass set", "role_add", "role_remove"}
+_orig_dp = {}
+
+
+def cmd_info(qn):
+    """Описание команды из дерева команд бота."""
+    parts = qn.split()
+    node = bot.tree.get_command(parts[0])
+    if node is not None and len(parts) > 1:
+        node = node.get_command(parts[1])
+    return node
+
+
+def apply_cmd_visibility():
+    """Команда с выданным доступом становится видимой всем в списке Discord, иначе её скроет «только для админов»."""
+    ca = data.get("cmd_access", {})
+    for top in bot.tree.get_commands():
+        _orig_dp.setdefault(top.name, top.default_permissions)
+        granted = any((k == top.name or k.startswith(top.name + " ")) and (v.get("roles") or v.get("users"))
+                      for k, v in ca.items())
+        top.default_permissions = None if granted else _orig_dp[top.name]
+
+
+async def resync_commands():
+    try:
+        apply_cmd_visibility()
+        await bot.tree.sync()
+    except Exception as e:
+        print("Не удалось обновить команды в Discord:", e)
+
+
+class CmdAccessView(OwnerView):
+    def __init__(self, owner, guild, block=0, cmd=None):
+        super().__init__(owner)
+        self.guild, self.block, self.cmd = guild, block, cmd
+        sel = discord.ui.Select(row=0, placeholder="Блок команд", options=[
+            discord.SelectOption(label=title[:100], value=str(i), default=(i == block))
+            for i, (title, _c) in enumerate(COMMAND_BLOCKS)])
+        sel.callback = self.on_block
+        self.add_item(sel)
+        cmds = COMMAND_BLOCKS[block][1]
+        ca = data.get("cmd_access", {})
+        copts = []
+        for qn, dflt in cmds:
+            extra = len((ca.get(qn) or {}).get("roles", [])) + len((ca.get(qn) or {}).get("users", []))
+            copts.append(discord.SelectOption(label="/" + qn, value=qn, default=(qn == cmd),
+                                              description=(dflt + (f" · добавлено: {extra}" if extra else ""))[:100]))
+        cs = discord.ui.Select(row=1, placeholder="Команда", options=copts)
+        cs.callback = self.on_cmd
+        self.add_item(cs)
+        if cmd:
+            rs = discord.ui.RoleSelect(row=2, placeholder="Добавить роли к этой команде", min_values=1, max_values=10)
+            rs.callback = self.on_roles
+            self.add_item(rs)
+            us = discord.ui.UserSelect(row=3, placeholder="Добавить людей к этой команде", min_values=1, max_values=10)
+            us.callback = self.on_users
+            self.add_item(us)
+            st = ca.get(cmd) or {}
+            opts = []
+            for rid in st.get("roles", []):
+                r = guild.get_role(int(rid))
+                opts.append(discord.SelectOption(label=("Роль: " + (r.name if r else "удалена"))[:100], value="r:" + rid))
+            for uid in st.get("users", []):
+                m = guild.get_member(int(uid))
+                opts.append(discord.SelectOption(label=("Человек: " + (m.display_name if m else uid))[:100], value="u:" + uid))
+            if opts:
+                opts = opts[:24] + [discord.SelectOption(label="🧹 Убрать всех", value="*")]
+                rm = discord.ui.Select(row=4, placeholder="Убрать из списка…", options=opts, min_values=1, max_values=1)
+                rm.callback = self.on_remove
+                self.add_item(rm)
+
+    def embed(self):
+        title, cmds = COMMAND_BLOCKS[self.block]
+        ca = data.get("cmd_access", {})
+        e = discord.Embed(title=f"🧩 Права команд: {title}", color=discord.Color.blurple())
+        if self.cmd is None:
+            lines = []
+            for qn, dflt in cmds:
+                node = cmd_info(qn)
+                st = ca.get(qn) or {}
+                extra = len(st.get("roles", [])) + len(st.get("users", []))
+                lines.append(f"`/{qn}` · {dflt}" + (f" · **+{extra}**" if extra else "")
+                             + (f"\n{node.description[:70]}" if node else ""))
+            e.description = "\n".join(lines) + "\n\nВыбери команду, чтобы добавить ей роли или людей."
+        else:
+            node = cmd_info(self.cmd)
+            dflt = dict(cmds).get(self.cmd, "—")
+            st = ca.get(self.cmd) or {}
+            e.description = (f"**/{self.cmd}**: {node.description if node else ''}\n"
+                             f"По умолчанию: **{dflt}**\n"
+                             "Добавленные роли и люди получают доступ дополнительно. Админы имеют доступ всегда.")
+            e.add_field(name="Добавленные роли", value=" ".join(f"<@&{r}>" for r in st.get("roles", [])) or "—", inline=False)
+            e.add_field(name="Добавленные люди", value=" ".join(f"<@{u}>" for u in st.get("users", [])) or "—", inline=False)
+            if self.cmd in RISKY_COMMANDS:
+                e.add_field(name="⚠️ Осторожно", value="Эта команда сильно влияет на сервер или данные бота. "
+                                                    "Давай доступ только тем, кому доверяешь.", inline=False)
+        return e
+
+    async def _refresh(self, interaction, block=None, cmd=...):
+        b = self.block if block is None else block
+        c = self.cmd if cmd is ... else cmd
+        v = CmdAccessView(self.owner, self.guild, b, c)
+        await interaction.response.edit_message(embed=v.embed(), view=v, allowed_mentions=NOMENT)
+
+    async def on_block(self, i):
+        await self._refresh(i, block=int(i.data["values"][0]), cmd=None)
+
+    async def on_cmd(self, i):
+        await self._refresh(i, cmd=i.data["values"][0])
+
+    async def _change(self, i, fn):
+        if not is_admin(i.user):
+            return await i.response.send_message("Нет прав.", ephemeral=True)
+        async with lock:
+            ca = data.setdefault("cmd_access", {})
+            st = ca.setdefault(self.cmd, {"roles": [], "users": []})
+            fn(st)
+            if not st["roles"] and not st["users"]:
+                ca.pop(self.cmd, None)
+            save()
+        log(f"⚙️ {i.user.mention} изменил(а) права команды /{self.cmd}")
+        spawn(resync_commands())
+        await self._refresh(i)
+
+    async def on_roles(self, i):
+        await self._change(i, lambda st: [st["roles"].append(v) for v in i.data["values"] if v not in st["roles"]])
+
+    async def on_users(self, i):
+        await self._change(i, lambda st: [st["users"].append(v) for v in i.data["values"] if v not in st["users"]])
+
+    async def on_remove(self, i):
+        v = i.data["values"][0]
+
+        def fn(st):
+            if v == "*":
+                st["roles"], st["users"] = [], []
+            else:
+                kind, _, x = v.partition(":")
+                lst = st["roles" if kind == "r" else "users"]
+                if x in lst:
+                    lst.remove(x)
+        await self._change(i, fn)
+
+
 # ---------------- Главное меню ----------------
 HUB_SECTIONS = [
     # (подпись, эмодзи, ряд, обработчик)
     ("Основное", "⚙️", 0), ("Проверки и доступ", "🔑", 0), ("Живой бот", "🤖", 0),
     ("Антислив", "🛡", 1), ("Защита от рейда", "🚨", 1), ("Копии и данные", "💾", 1),
     ("Автоочистка", "🧹", 2), ("Дни рождения", "🎂", 2), ("Медиа", "🎬", 2), ("Эмодзи", "😊", 2),
+    ("Права команд", "🧩", 3),
 ]
 
 
@@ -7509,6 +7742,9 @@ class HubView(OwnerView):
                 return await ai_cmd.callback(i)
             if label == "Эмодзи":
                 return await emoji_cmd.callback(i)
+            if label == "Права команд":
+                v = CmdAccessView(i.user.id, g)
+                return await i.response.send_message(embed=v.embed(), view=v, ephemeral=True, allowed_mentions=NOMENT)
             panel = {"Антислив": AnPanel, "Защита от рейда": RaidPanel, "Копии и данные": DataPanel,
                      "Автоочистка": AcPanel, "Дни рождения": BdayPanel, "Медиа": MediaPanel}[label](i.user.id, g)
             await i.response.send_message(embed=panel.embed(), view=panel, ephemeral=True, allowed_mentions=NOMENT)
